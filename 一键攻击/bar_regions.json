@@ -1,0 +1,38 @@
+{
+  "player_hp": {
+    "left": 517,
+    "top": 772,
+    "width": 121,
+    "height": 19
+  },
+  "player_mana": {
+    "left": 514,
+    "top": 790,
+    "width": 124,
+    "height": 14
+  },
+  "pet_hp": {
+    "left": 567,
+    "top": 820,
+    "width": 70,
+    "height": 12
+  },
+  "target_hp": {
+    "left": 1283,
+    "top": 771,
+    "width": 123,
+    "height": 19
+  },
+  "range_box": {
+    "left": 925,
+    "top": 627,
+    "width": 72,
+    "height": 26
+  },
+  "breath_learned": {
+    "left": 863,
+    "top": 103,
+    "width": 193,
+    "height": 11
+  }
+}
