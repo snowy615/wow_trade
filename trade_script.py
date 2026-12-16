@@ -5,7 +5,8 @@ It finds trades, sizes them, says the most to pay and the least to accept, and
 keeps your profit record. It never touches the game: no key presses, no clicks,
 no screen reading. You place the trades yourself.
 
-Needs Python 3.9+ and nothing else.
+Needs Python 3.9+ and nothing else. On Windows, double-click start_trade_finder.bat
+for a menu. Or type commands:
 
   python trade_script.py scan --gold 500 --professions Leatherworking Mining
   python trade_script.py watch --gold 500 --professions Leatherworking
@@ -31,6 +32,7 @@ MARKET = "us-2-111"          # 111 = Normal Alliance, 114 = Normal Horde, 110 = 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / ".ah_cache"
 LEDGER = HERE / "trades.json"
+SETTINGS = HERE / "settings.json"
 
 AH_CUT = 0.05                # the auction house keeps 5% of every sale
 DEPOSIT = 0.30               # assumed 24h deposit, as a share of vendor value (unverified for Forever)
@@ -425,6 +427,85 @@ def replay(window, gold, recipes, vendor, series, slip, share, delay):
     return cash - gold, len(done), sum(p["got"] > p["cost"] for p in done)
 
 
+# ---------------------------------------------------------------- menu (used when started with no command)
+def ask(prompt, convert, default=None):
+    while True:
+        text = input(prompt).strip()
+        if not text and default is not None:
+            return default
+        try:
+            return convert(text)
+        except (ValueError, argparse.ArgumentTypeError) as e:
+            print(f"  Please try again: {e}")
+
+
+def whole(text):
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError("type a whole number, 1 or more")
+    return int(text)
+
+
+def choose_settings():
+    names = sorted({r["prof"] for r in load_recipes()[0]})
+    for i, n in enumerate(names, 1):
+        print(f"  {i}. {n}")
+
+    def pick(text):
+        nums = [int(x) for x in re.findall(r"\d+", text)]
+        if not nums or any(not 1 <= n <= len(names) for n in nums):
+            raise ValueError(f"type numbers from 1 to {len(names)}, e.g. 8 10")
+        return [names[n - 1] for n in dict.fromkeys(nums)]
+
+    cfg = dict(professions=ask("Numbers of your professions (e.g. 8 10): ", pick),
+               gold=ask("How much gold can you trade with? ", whole))
+    SETTINGS.write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg
+
+
+def menu():
+    print("WoW auction trade finder. It suggests trades; you place them in the game.")
+    cfg = json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else choose_settings()
+    while True:
+        print(f"\n--- {', '.join(cfg['professions'])} | {cfg['gold']}g ---\n"
+              "1. Find trades now\n2. Check every hour\n3. I bought materials\n4. I sold something\n"
+              "5. My trades and profit\n6. Change professions or gold\n7. Quit")
+        choice = input("Choose 1-7: ").strip()
+        try:
+            if choice == "1":
+                scan(cfg["gold"] * 10000, cfg["professions"], 5)
+            elif choice == "2":
+                watch(cfg["gold"] * 10000, cfg["professions"], 5)
+            elif choice == "3":
+                bought(ask("Item you are making: ", lambda x: x or whole(x)), ask("How many will you make? ", whole),
+                       ask("Total spent on materials (e.g. 9g40s): ", parse_money))
+            elif choice == "4":
+                status()
+                sold(ask("Trade number: ", whole), ask("How many sold? ", whole),
+                     ask("Price for ONE, before the 5% cut (e.g. 58s): ", parse_money))
+            elif choice == "5":
+                status()
+            elif choice == "6":
+                cfg = choose_settings()
+            elif choice == "7":
+                return
+        except SystemExit as e:
+            print(e)
+        except KeyboardInterrupt:
+            print("\nBack to the menu.")
+
+
+def watch(gold, professions, limit):
+    print("Scanning once an hour. Press Ctrl+C to stop.")
+    while True:
+        try:
+            scan(gold, professions, limit, fresh=True)
+        except SystemExit as e:
+            print(f"{e} Will retry next hour.")
+        print("\a", end="", flush=True)
+        # new prices appear about 17 minutes past each hour
+        time.sleep((20 * 60 - time.time() % 3600) % 3600 or 3600)
+
+
 # ---------------------------------------------------------------- command line
 def main():
     def qty(text):
@@ -434,7 +515,7 @@ def main():
         return n
 
     ap = argparse.ArgumentParser(description="Finds auction house trades. You place them yourself.")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
     for name, text in (("scan", "find trades now"), ("watch", "scan every hour"), ("backtest", "test on past prices")):
         s = sub.add_parser(name, help=text)
         s.add_argument("--gold", type=qty, default=500, help="how much gold you can trade with")
@@ -454,18 +535,15 @@ def main():
     sub.add_parser("status", help="open trades and profit")
     a = ap.parse_args()
 
+    if not a.cmd:
+        return menu()
     if a.cmd in ("scan", "watch") and not a.professions:
         raise SystemExit("Add your professions, e.g. --professions Leatherworking Mining\n"
                          "Plain buy-low, sell-high lost gold in testing, so only crafting trades are suggested.")
     if a.cmd == "scan":
         scan(a.gold * 10000, a.professions, a.limit)
     elif a.cmd == "watch":
-        print("Scanning once an hour. Press Ctrl+C to stop.")
-        while True:
-            scan(a.gold * 10000, a.professions, a.limit, fresh=True)
-            print("\a", end="", flush=True)
-            # new prices appear about 17 minutes past each hour
-            time.sleep((20 * 60 - time.time() % 3600) % 3600 or 3600)
+        watch(a.gold * 10000, a.professions, a.limit)
     elif a.cmd == "backtest":
         data = backtest_data(a.recipes)
         for label, slip, share, delay in (("Normal assumptions", 0.01, 0.10, 1),
@@ -482,7 +560,10 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):   # Windows consoles can crash on unusual characters
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         sys.exit("\nStopped.")
