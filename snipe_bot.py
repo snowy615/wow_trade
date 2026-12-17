@@ -119,6 +119,11 @@ def judge(item, price):
             return dict(kind="FLIP", max_unit=v["max_buy"], unit_value=v["value"], why=v["why"],
                         per_day=v["per_day"], sell=v["sell"])
     if V.vendor_deal(price, vendor):
+        below = sum(1 for a in item["asks24"] if a and a < vendor - V.VENDOR_MIN_UNIT)
+        if below >= 12:
+            # under the vendor price for most of the day and nobody took it: the vendor price in
+            # the data is probably wrong (the item may not sell to vendors at that price)
+            return None
         return dict(kind="VENDOR", max_unit=vendor - V.VENDOR_MIN_UNIT, unit_value=vendor,
                     why=f"vendor pays {vendor}c", per_day=None, sell=vendor)
     return None
