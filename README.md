@@ -70,8 +70,14 @@ for. For each item, from the last 48-72 hours of hourly data:
 7. **Most we pay** = min(value - 5c, value / 1.2). Flips only for items selling 200+ a day whose
    listings sell at least 45% of the time.
 
-A vendor deal is skipped if the item has been listed under its vendor price for 12+ of the last 24
-hours: when nobody takes free money for that long, the vendor price in the data is probably wrong.
+The vendor price is the **Sell Price** line on an item's tooltip (what an NPC merchant pays).
+Because the price data can be wrong for some items, a vendor deal is double-checked in game:
+
+- Skipped if the item has been listed under its vendor price for 12+ of the last 24 hours: when
+  nobody takes free money for that long, the vendor price in the data is probably wrong.
+- On the buy screen the bot hovers the item's icon and reads **Sell Price** from the real tooltip.
+  No readable Sell Price (some items cannot be sold to vendors): no purchase. If the tooltip
+  differs from the data, the tooltip wins and the deal is re-checked at that price.
 
 ## How a purchase happens
 
@@ -81,7 +87,8 @@ hours: when nobody takes free money for that long, the vendor price in the data 
 2. Each row's name is matched against every item on the market (so "Raw Rainbow Fin Albacore" is
    never mistaken for "Rainbow Fin Albacore"), then judged by the model above. Rows that are not
    at least 20% under the 24 h average sale price are skipped without fetching history.
-3. For a deal: click the row, check the buy screen shows exactly that item, read the **order book**
+3. For a deal: click the row, check the buy screen shows exactly that item (for a vendor deal, also
+   hover the icon and confirm the tooltip's Sell Price), read the **order book**
    (price and quantity of every price level), and buy only the units within the price limit, the
    budget and the 2%-of-daily-sales cap.
 4. Type the quantity, read the Total. If the Total does not match the order book, do not buy.

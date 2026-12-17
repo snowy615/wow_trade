@@ -144,6 +144,33 @@ def buy_screen_shows(win, name, idx):
     return any(resolve(idx, l) == want for l in lines)
 
 
+def tooltip_sell_price(sct, win):
+    """Hover the item icon on the buy screen and read 'Sell Price' from its tooltip (what a vendor
+    really pays). Returns copper, or None if the tooltip has no sell price or cannot be read."""
+    s = win.scale
+    qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
+    if not qty:
+        return None
+    icon = (qty.cx - int(28 * s), qty.cy - int(77 * s))      # the round item icon left of the name
+    human.move_to((icon[0] + random.randint(-4, 4), icon[1] + random.randint(-4, 4)))
+    time.sleep(human.lognormal(0.9, 0.2, 0.6, 1.4))           # let the tooltip appear
+    mon = win.mon
+    x0, y0 = max(mon["left"], icon[0] - 80), max(mon["top"], icon[1] - 320)
+    w = min(mon["left"] + mon["width"], icon[0] + 620) - x0
+    h = min(mon["top"] + mon["height"], icon[1] + 360) - y0
+    shot = ah_ui.grab(sct, x0, y0, w, h)
+    res, _ = vis.ocr()(shot)
+    price = None
+    for box, txt, sc in res or []:
+        if re.search(r"sell\s*price", str(txt), re.I):
+            bx1 = int(min(p[0] for p in box))
+            by1, by2 = int(min(p[1] for p in box)), int(max(p[1] for p in box))
+            price = vis.read_money(shot[max(0, by1 - 3):by2 + 3, bx1:bx1 + int(180 * s)])
+            break
+    human.move_to((icon[0] + random.randint(150, 260), icon[1] + random.randint(60, 140)))   # move off it
+    return price
+
+
 def read_book(sct, win):
     """The order book on the right of the buy screen: [(unit_price, units)], cheapest first."""
     av = win.find(r"Available$", above=win.bottom_tabs_y)
@@ -191,6 +218,22 @@ def buy_row(sct, win, item, deal, read_name, price, centre):
         say(f"   the buy screen does not show {name}; not buying")
         win.dump("snipe_wrong_item")
         return 0
+    if deal["kind"] == "VENDOR":
+        real = tooltip_sell_price(sct, win)
+        if real is None:
+            say("   could not read a Sell Price on the item's tooltip; not buying a vendor deal blind")
+            win.dump("snipe_no_sell_price")
+            return 0
+        if real != deal["unit_value"]:
+            say(f"   tooltip says a vendor pays {ts.money(real)}, the data said {ts.money(deal['unit_value'])}: "
+                f"using the tooltip")
+            deal = dict(deal, unit_value=real, max_unit=real - V.VENDOR_MIN_UNIT, sell=real,
+                        why=f"tooltip Sell Price {real}c")
+        else:
+            say(f"   tooltip confirms a vendor pays {ts.money(real)}")
+        if price > deal["max_unit"]:
+            say("   not under the real sell price; not buying")
+            return 0
     book = read_book(sct, win)
     if not book:
         say("   cannot read the order book; not buying")
