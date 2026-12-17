@@ -189,3 +189,30 @@ def find_icon(area_bgr, icon_bgr, min_score=0.75):
         if score > best[0]:
             best = (score, (loc[0] + size // 2, loc[1] + size // 2))
     return best[1] if best[0] >= min_score else None
+
+
+def icon_candidates(area_bgr, icon_bgr, n=6, min_score=0.5):
+    """Places in area that look like icon (any size 18-50 px), best first: [((x, y), score)]."""
+    if icon_bgr is None or area_bgr is None:
+        return []
+    found = []
+    for size in range(18, 52, 2):
+        if area_bgr.shape[0] < size or area_bgr.shape[1] < size:
+            break
+        t = cv2.resize(icon_bgr, (size, size), interpolation=cv2.INTER_AREA)
+        r = cv2.matchTemplate(area_bgr, t, cv2.TM_CCOEFF_NORMED)
+        for _ in range(n):
+            _, score, _, loc = cv2.minMaxLoc(r)
+            if score < min_score:
+                break
+            found.append((score, (loc[0] + size // 2, loc[1] + size // 2)))
+            x, y = loc
+            r[max(0, y - size):y + size, max(0, x - size):x + size] = -1
+    found.sort(key=lambda f: -f[0])
+    out = []
+    for score, (x, y) in found:                    # one candidate per spot
+        if all(abs(x - ox) > 14 or abs(y - oy) > 14 for (ox, oy), _ in out):
+            out.append(((x, y), score))
+        if len(out) >= n:
+            break
+    return out
