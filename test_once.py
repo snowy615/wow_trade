@@ -2,9 +2,9 @@
 One-off end-to-end test of the auction house bot, with almost no gold at risk. No calibration:
 it finds the auction house window and its buttons on screen by itself.
 
-  1. Pull the latest price data and pick busy items that cost 1-2 copper.
-  2. In game: Buy tab, type the name in the Search box, click Search, read the results,
-     check the live price is still 1-2 copper, select it, buy ONE.
+  1. Pull the latest price data and pick the busiest item that costs 1-2 copper.
+  2. In game: Buy tab, type its name in the Search box, click Search, wait for the results,
+     check the live price is still 1-2 copper, select it, buy ONE. Only this one item is tried.
   3. Check the gold display went down by what was paid.
   4. Sell tab: put that item in the slot, list ONE at the same unit price.
   5. Stop and print a pass/fail report (also saved to test_once_result.json).
@@ -68,6 +68,24 @@ def cheap_items():
     return picks[:CANDIDATES], age, len(items)
 
 
+def wait_for_results(win, lay, name, old, timeout=15):
+    """After clicking Search: wait until the list shows the new results (not 'Searching...' or the old list)."""
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        time.sleep(0.8)
+        rows = win.results(lay)
+        names = [r[1] for r in rows]
+        if any("search" in n.lower() for n in names):
+            continue                                  # still 'Searching...'
+        if bot.best_row(rows, name):
+            return rows
+        if names and names != old and names == last:
+            return rows                               # new list, stable for two reads, but no match
+        last = names
+    return win.results(lay)
+
+
 def act(text, pos):
     print(f"   -> {text} at {pos}", flush=True)
     bot.click(pos)
@@ -116,64 +134,64 @@ def main():
         gold_before = win.wallet()
         log("read gold", gold_before is not None, ts.money(gold_before or 0))
 
-        bought = None
-        for p in picks:
-            name = p["name"]
-            print(f"\n[Search] {name}", flush=True)
-            print(f"   -> type '{name}' into the Search box at {lay['search_box']}", flush=True)
-            bot.type_into(lay["search_box"], name)
-            act("click the Search button", lay["search_button"])
-            time.sleep(2.0)
-            rows = win.results(lay)
-            print("   results: " + "; ".join(f"{r[1]} {vis.money_str(r[2])}" for r in rows[:8]), flush=True)
-            row = bot.best_row(rows, name)
-            if not row:
-                print(f"   {name}: not in the results, next item", flush=True)
-                continue
-            _, read_name, price, centre, icon = row
-            if price is None or price > MAX_PRICE:
-                print(f"   {name}: live price {vis.money_str(price)} is over {MAX_PRICE}c, next item", flush=True)
-                continue
-            log("search and read live price", True, f"'{read_name}' cheapest {vis.money_str(price)}")
-            act(f"select '{read_name}'", centre)
-            time.sleep(1.5)
-            win.read()
-            win.dump("after_selecting_item")
-            print("   buy screen text: " + win.texts_str(), flush=True)
+        p = picks[0]
+        name = p["name"]
+        print(f"\n========== BUY: {name} (price data says {ts.money(p['ask'])}) ==========", flush=True)
+        print(f"[Buy 1/5] Type '{name}' into the Search box", flush=True)
+        old = [r[1] for r in win.results(lay)]
+        bot.type_into(lay["search_box"], name)
+        print("[Buy 2/5] Click the Search button and wait for the results", flush=True)
+        act("click Search", lay["search_button"])
+        rows = wait_for_results(win, lay, name, old)
+        print("   results: " + ("; ".join(f"{r[1]} = {vis.money_str(r[2])}" for r in rows[:8]) or "(none)"), flush=True)
+        row = bot.best_row(rows, name)
+        if not row:
+            fail("search", f"'{name}' is not in the results", win, "not_in_results")
+        _, read_name, price, centre, icon = row
+        if price is None or price > MAX_PRICE:
+            fail("search", f"'{read_name}' costs {vis.money_str(price)} now, over the {MAX_PRICE}c test limit", win)
+        log("search", True, f"found '{read_name}', cheapest {vis.money_str(price)}")
 
-            qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
-            if qty:
-                print(f"   -> type 1 into the quantity box at {(qty.x2 + int(84 * s), qty.cy)}", flush=True)
-                bot.type_into((qty.x2 + int(84 * s), qty.cy), 1)
-                time.sleep(0.8)
-                win.read()
-            total_lbl = win.find(r"^Total", above=win.bottom_tabs_y)
-            total = None
-            if total_lbl:
-                total = vis.read_money(ah_ui.grab(sct, total_lbl.x2 + 4, total_lbl.cy - int(10 * s), int(220 * s), int(20 * s)))
-            buy_btn = win.find(r"^(Buy( ?Now| ?out| ?It)?|Purchase)$", above=win.bottom_tabs_y - int(10 * s), pick="last")
-            if not buy_btn:
-                fail("find Buy button", "no Buy / Buy Now button after selecting the item", win, "no_buy_button")
-            if total is None:
-                fail("read total before buying", "no readable Total price; not buying blind", win, "no_total")
-            if total > MAX_PRICE:
-                fail("read total before buying", f"total {vis.money_str(total)} is over {MAX_PRICE}c; not buying", win)
-            log("read total before buying", True, f"{vis.money_str(total)} (Buy button '{buy_btn.text}')")
-            bot.countdown(f"BUYING 1 x {name} for {vis.money_str(total)}")
-            act("click Buy", (buy_btn.cx, buy_btn.cy))
+        print(f"[Buy 3/5] Click '{read_name}' in the results", flush=True)
+        act(f"select '{read_name}'", centre)
+        time.sleep(1.5)
+        win.read()
+        win.dump("after_selecting_item")
+        print("   screen now shows: " + win.texts_str(), flush=True)
+
+        print("[Buy 4/5] Set quantity 1 and read the total", flush=True)
+        qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
+        if qty:
+            bot.type_into((qty.x2 + int(84 * s), qty.cy), 1)
+            time.sleep(0.8)
+            win.read()
+        else:
+            print("   no Quantity box on this screen; buying the default amount", flush=True)
+        total_lbl = win.find(r"^Total", above=win.bottom_tabs_y)
+        total = None
+        if total_lbl:
+            total = vis.read_money(ah_ui.grab(sct, total_lbl.x2 + 4, total_lbl.cy - int(10 * s), int(220 * s), int(20 * s)))
+        buy_btn = win.find(r"^(Buy( ?Now| ?out| ?It)?|Purchase)$", above=win.bottom_tabs_y - int(10 * s), pick="last")
+        if not buy_btn:
+            fail("buy", "no Buy / Buy Now button after selecting the item", win, "no_buy_button")
+        if total is None:
+            fail("buy", "no readable Total price on the buy screen; not buying blind", win, "no_total")
+        if total > MAX_PRICE:
+            fail("buy", f"total {vis.money_str(total)} is over {MAX_PRICE}c; not buying", win)
+
+        print(f"[Buy 5/5] Press '{buy_btn.text}' (total {vis.money_str(total)})", flush=True)
+        bot.countdown(f"BUYING 1 x {read_name} for {vis.money_str(total)}")
+        act(f"click '{buy_btn.text}'", (buy_btn.cx, buy_btn.cy))
+        time.sleep(1.5)
+        before = {t.text for t in win.texts}
+        win.read()
+        confirm = win.find(r"^(Confirm|Accept|Yes|Okay|OK|Buy Now|Purchase)$")
+        if confirm and confirm.text not in before:
+            act(f"click '{confirm.text}' to confirm", (confirm.cx, confirm.cy))
             time.sleep(1.5)
-            before = {t.text for t in win.texts}
-            win.read()
-            confirm = win.find(r"^(Confirm|Accept|Yes|Okay|OK|Buy Now|Purchase)$")
-            if confirm and confirm.text not in before:
-                act(f"click '{confirm.text}' to confirm", (confirm.cx, confirm.cy))
-                time.sleep(1.5)
-            win.read()
-            win.dump("after_buying")
-            bought = (name, total, icon)
-            break
-        if not bought:
-            fail("buy one cheap item", "none of the 1-2c items could be bought", win, "nothing_bought")
+        win.read()
+        win.dump("after_buying")
+        bought = (name, total, icon)
         name, paid, icon = bought
 
         # 3. gold went down?
@@ -186,6 +204,7 @@ def main():
             log("buy one cheap item", False, f"clicked Buy for {name}, could not read gold to confirm")
 
         # 4. list it again at the same price
+        print(f"\n========== SELL: {name} at {ts.money(max(1, paid))} ==========", flush=True)
         spot = find_in_bags(sct, win, icon)
         if not spot:
             print(f"\n{name} is not in your bags (maybe the mailbox). Collect it and come back to the auction "

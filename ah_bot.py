@@ -148,35 +148,85 @@ def pause(lo=0.15, hi=0.3):
     time.sleep(random.uniform(lo, hi))
 
 
+def _ease(t):
+    # slow start, fast middle, slow finish, like a hand
+    return t * t * (3 - 2 * t)
+
+
+def move_to(target, speed=1.0):
+    """
+    Glide the mouse to target like a person: a gently curved path with a random bend,
+    small wobble, speed that eases in and out, and sometimes a tiny overshoot that is corrected.
+    """
+    x0, y0 = mouse.position
+    x1, y1 = float(target[0]), float(target[1])
+    dx, dy = x1 - x0, y1 - y0
+    dist = (dx * dx + dy * dy) ** 0.5
+    if dist < 2:
+        mouse.position = (int(x1), int(y1))
+        return
+    # one or two control points pushed sideways from the straight line
+    nx, ny = -dy / dist, dx / dist
+    bend = random.uniform(0.08, 0.22) * dist * random.choice((-1, 1))
+    c1 = (x0 + dx * random.uniform(0.2, 0.4) + nx * bend, y0 + dy * random.uniform(0.2, 0.4) + ny * bend)
+    c2 = (x0 + dx * random.uniform(0.6, 0.8) + nx * bend * random.uniform(0.3, 0.9),
+          y0 + dy * random.uniform(0.6, 0.8) + ny * bend * random.uniform(0.3, 0.9))
+    overshoot = dist > 150 and random.random() < 0.35
+    end = (x1 + dx / dist * random.uniform(4, 10), y1 + dy / dist * random.uniform(4, 10)) if overshoot else (x1, y1)
+    duration = (0.18 + dist / random.uniform(1400, 2200)) / speed
+    steps = max(12, int(duration * 120))
+    wobble = random.uniform(0.4, 1.2)
+    for i in range(1, steps + 1):
+        t = _ease(i / steps)
+        u = 1 - t
+        bx = u ** 3 * x0 + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t ** 3 * end[0]
+        by = u ** 3 * y0 + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t ** 3 * end[1]
+        if i < steps:
+            bx += random.gauss(0, wobble)
+            by += random.gauss(0, wobble)
+        mouse.position = (int(round(bx)), int(round(by)))
+        time.sleep(duration / steps * random.uniform(0.7, 1.3))
+    if overshoot:                                   # notice the overshoot and settle back on the target
+        time.sleep(random.uniform(0.05, 0.12))
+        for i in range(1, 7):
+            t = _ease(i / 6)
+            mouse.position = (int(round(end[0] + (x1 - end[0]) * t)), int(round(end[1] + (y1 - end[1]) * t)))
+            time.sleep(random.uniform(0.01, 0.025))
+    mouse.position = (int(round(x1)), int(round(y1)))
+
+
 def click(pos, button=Button.left):
     x, y = pos
-    mouse.position = (int(x + random.randint(-2, 2)), int(y + random.randint(-1, 1)))
-    pause(0.08, 0.15)
-    mouse.click(button)
+    move_to((x + random.uniform(-2.5, 2.5), y + random.uniform(-1.5, 1.5)))
+    pause(0.06, 0.16)
+    mouse.press(button)
+    time.sleep(random.uniform(0.05, 0.11))         # a real click is held for a moment
+    mouse.release(button)
     pause()
 
 
 def drag(src, dst):
-    mouse.position = (int(src[0]), int(src[1]))
-    pause(0.1, 0.2)
+    move_to(src)
+    pause(0.12, 0.25)
     mouse.press(Button.left)
-    pause(0.1, 0.2)
-    for t in (0.3, 0.6, 1.0):
-        mouse.position = (int(src[0] + (dst[0] - src[0]) * t), int(src[1] + (dst[1] - src[1]) * t))
-        time.sleep(0.05)
+    pause(0.12, 0.22)
+    move_to(dst, speed=0.8)
     pause(0.1, 0.2)
     mouse.release(Button.left)
     pause()
 
 
 def type_into(pos, text):
-    """Click an edit box, clear it and type. WoW boxes do not all support Ctrl+A, so use End + Backspace."""
+    """Click an edit box, clear it and type at a human pace. WoW boxes do not all support Ctrl+A, so End + Backspace."""
     click(pos)
     keyboard.press_and_release("end")
-    for _ in range(40):
+    for _ in range(30):
         keyboard.press_and_release("backspace")
-        time.sleep(0.01)
-    keyboard.write(str(text), delay=0.03)
+        time.sleep(random.uniform(0.008, 0.02))
+    pause(0.1, 0.25)
+    for ch in str(text):
+        keyboard.write(ch)
+        time.sleep(random.uniform(0.05, 0.14) + (random.uniform(0.1, 0.25) if ch == " " and random.random() < 0.3 else 0))
     pause()
 
 
