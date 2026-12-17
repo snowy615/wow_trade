@@ -2,3 +2,7 @@ __pycache__/
 .ah_cache/
 trades.json
 settings.json
+.venv/
+ah_layout.json
+ah_anchor.png
+icons/

@@ -1,0 +1,6 @@
+opencv-python
+numpy
+mss
+pynput
+keyboard
+rapidocr_onnxruntime

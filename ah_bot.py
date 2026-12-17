@@ -1,0 +1,453 @@
+"""
+Auction house bot: clicks the in-game auction house to buy dipped items and list them again.
+
+It uses trade_script.py to decide WHAT to trade (buy-and-resell picks from hourly price data,
+its money rules and its trades.json record). This file does the clicking, typing and reading.
+
+  python ah_bot.py calibrate     once: show the bot where each button is (hover + F8)
+  python ah_bot.py check         read the open AH window and print what it sees (no clicks)
+  python ah_bot.py run           loop: F10 start/pause, F12 quit. Practice mode: does everything
+                                 except the final Buy / Create Auction clicks
+  python ah_bot.py run --live    the same, but really buys and lists
+
+Needs: pip install -r requirements.txt   (opencv-python, numpy, mss, pynput, keyboard, rapidocr_onnxruntime)
+"""
+
+import argparse
+import ctypes
+import json
+import random
+import sys
+import time
+from pathlib import Path
+
+try:                                   # real pixels, so mouse and screenshots agree on scaled screens
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+
+import cv2
+import keyboard
+import mss
+import numpy as np
+from pynput.mouse import Button, Controller
+
+import ah_vision as vis
+import trade_script as ts
+
+HERE = Path(__file__).resolve().parent
+LAYOUT = HERE / "ah_layout.json"
+ANCHOR = HERE / "ah_anchor.png"
+ICONS = HERE / "icons"
+
+TOGGLE_KEY = "f10"
+QUIT_KEY = "f12"
+SCAN_EVERY = 60 * 60          # new price data appears hourly
+IDLE_SLEEP = 30               # seconds between rounds
+RELIST_AFTER = 8 * 3600       # an 8 Hours listing comes back unsold after this
+MAX_BUYS_PER_SCAN = 5
+
+# (key, what to hover over, required)
+STEPS = [
+    ("anchor", "the red 'Scan AH' button at the top right of the window (used to follow the window if it moves)", True),
+    ("buy_tab", "the 'Buy' tab at the bottom of the window", True),
+    ("sell_tab", "the 'Sell' tab at the bottom of the window", True),
+    ("search_box", "the Search box (Buy tab)", True),
+    ("search_button", "the red 'Search' button (Buy tab)", True),
+    ("row1_price_left", "FIRST result row: the LEFT end of the Price column", True),
+    ("row1_name_left", "FIRST result row: the line between Price and Name columns", True),
+    ("row1_name_right", "FIRST result row: the RIGHT end of the Name column", True),
+    ("row2", "anywhere on the SECOND result row", True),
+    ("row_last", "anywhere on the LAST fully visible result row", True),
+    ("buy_qty_box", "after clicking a result: the quantity box for buying", True),
+    ("buy_total_left", "after clicking a result: LEFT end of the TOTAL price shown before buying", True),
+    ("buy_total_right", "after clicking a result: RIGHT end of that total price", True),
+    ("buy_button", "after clicking a result: the Buy / Buy Now button", True),
+    ("buy_confirm", "the confirm button that pops up after Buy (press F9 if there is none)", False),
+    ("buy_back", "the button that goes back to the result list (press F9 if there is none)", False),
+    ("sell_slot", "Sell tab: the empty item slot (top left)", True),
+    ("sell_qty_box", "Sell tab: the Quantity box", True),
+    ("sell_gold", "Sell tab: the GOLD box of Unit Price", True),
+    ("sell_silver", "Sell tab: the SILVER box of Unit Price", True),
+    ("sell_copper", "Sell tab: the COPPER box of Unit Price", True),
+    ("sell_create", "Sell tab: the 'Create Auction' button", True),
+    ("sell_list_left", "Sell tab, with an item in the slot: FIRST row of the right list, LEFT end of Unit Price", True),
+    ("sell_list_right", "Sell tab, same row: RIGHT end of Unit Price", True),
+    ("wallet_left", "the money display at the bottom left of the window: its LEFT end", True),
+    ("wallet_right", "the money display: its RIGHT end", True),
+    ("bag_tl", "your open bags: the TOP LEFT corner of the slots", True),
+    ("bag_br", "your open bags: the BOTTOM RIGHT corner of the slots", True),
+]
+
+mouse = Controller()
+running = False
+quitting = False
+
+
+# ---------------------------------------------------------------- layout
+class Layout:
+    def __init__(self, data):
+        self.p = {k: tuple(v) for k, v in data["points"].items()}
+        self.anchor_box = data["anchor_box"]
+        self.templ = cv2.imread(str(ANCHOR))
+        self.dx = self.dy = 0
+
+    def has(self, key):
+        return key in self.p
+
+    def pt(self, key):
+        x, y = self.p[key]
+        return x + self.dx, y + self.dy
+
+    def locate(self, sct):
+        """Find the AH window. True if open (and remember how far it moved since calibration)."""
+        ax, ay, aw, ah = self.anchor_box
+        mon = monitor_for(sct, ax, ay)
+        shot = grab(sct, mon["left"], mon["top"], mon["width"], mon["height"])
+        loc, _ = vis.find_template(shot, self.templ, 0.8)
+        if loc is None:
+            return False
+        self.dx, self.dy = mon["left"] + loc[0] - ax, mon["top"] + loc[1] - ay
+        return True
+
+    def line(self, sct, left_key, right_key, half_h=10):
+        (x1, y1), (x2, _) = self.pt(left_key), self.pt(right_key)
+        return grab(sct, min(x1, x2), y1 - half_h, abs(x2 - x1), 2 * half_h)
+
+    def rows(self):
+        x0, y1 = self.pt("row1_price_left")
+        _, y2 = self.pt("row2")
+        _, yl = self.pt("row_last")
+        dy = y2 - y1
+        n = max(1, int(round((yl - y1) / dy)) + 1) if dy > 0 else 1
+        return y1, dy, n
+
+
+def load_layout():
+    if not LAYOUT.exists() or not ANCHOR.exists():
+        sys.exit("No layout yet. Open the auction house and run:  python ah_bot.py calibrate")
+    return Layout(json.loads(LAYOUT.read_text(encoding="utf-8")))
+
+
+def monitor_for(sct, x, y):
+    for m in sct.monitors[1:]:
+        if m["left"] <= x < m["left"] + m["width"] and m["top"] <= y < m["top"] + m["height"]:
+            return m
+    return sct.monitors[1]
+
+
+def grab(sct, left, top, width, height):
+    shot = sct.grab({"left": int(left), "top": int(top), "width": max(1, int(width)), "height": max(1, int(height))})
+    return np.ascontiguousarray(np.asarray(shot)[:, :, :3])
+
+
+# ---------------------------------------------------------------- input
+def pause(lo=0.15, hi=0.3):
+    time.sleep(random.uniform(lo, hi))
+
+
+def click(pos, button=Button.left):
+    x, y = pos
+    mouse.position = (int(x + random.randint(-2, 2)), int(y + random.randint(-1, 1)))
+    pause(0.08, 0.15)
+    mouse.click(button)
+    pause()
+
+
+def drag(src, dst):
+    mouse.position = (int(src[0]), int(src[1]))
+    pause(0.1, 0.2)
+    mouse.press(Button.left)
+    pause(0.1, 0.2)
+    for t in (0.3, 0.6, 1.0):
+        mouse.position = (int(src[0] + (dst[0] - src[0]) * t), int(src[1] + (dst[1] - src[1]) * t))
+        time.sleep(0.05)
+    pause(0.1, 0.2)
+    mouse.release(Button.left)
+    pause()
+
+
+def type_into(pos, text):
+    """Click an edit box, clear it and type. WoW boxes do not all support Ctrl+A, so use End + Backspace."""
+    click(pos)
+    keyboard.press_and_release("end")
+    for _ in range(40):
+        keyboard.press_and_release("backspace")
+        time.sleep(0.01)
+    keyboard.write(str(text), delay=0.03)
+    pause()
+
+
+def stopped():
+    return quitting or not running
+
+
+# ---------------------------------------------------------------- reading
+def read_results(sct, lay, icons=False):
+    """Rows of the Buy tab result list: [(row_index, name, unit_price, centre_point, icon)]."""
+    y1, dy, n = lay.rows()
+    xp, _ = lay.pt("row1_price_left")
+    xn, _ = lay.pt("row1_name_left")
+    xr, _ = lay.pt("row1_name_right")
+    out = []
+    for i in range(n):
+        y = y1 + i * dy
+        half = max(7, int(dy * 0.45))
+        price = vis.read_money(grab(sct, xp, y - half, xn - xp, 2 * half))
+        strip = grab(sct, xn, y - half, xr - xn, 2 * half)
+        icon_w = min(strip.shape[0] + 4, strip.shape[1])     # the item icon sits at the start of the name
+        name = vis.read_name(strip[:, icon_w:])
+        icon = strip[:, 2:icon_w - 2].copy() if icons else None
+        if name or price is not None:
+            out.append((i, name, price, ((xn + xr) // 2, y), icon))
+    return out
+
+
+def best_row(rows, wanted):
+    scored = sorted(((vis.name_score(r[1], wanted), r) for r in rows), key=lambda x: -x[0])
+    if not scored or scored[0][0] < 0.85:
+        return None
+    if len(scored) > 1 and scored[1][0] > scored[0][0] - 0.05 and scored[1][1][2] != scored[0][1][2]:
+        # two near-identical names with different prices: too risky to guess
+        return None
+    # equal names (several listings of one item): take the cheapest
+    same = [r for s, r in scored if s >= scored[0][0] - 0.02 and r[2] is not None]
+    return min(same, key=lambda r: r[2]) if same else None
+
+
+def icon_path(name):
+    return ICONS / (vis.normalise_name(name).replace(" ", "_") + ".png")
+
+
+def save_icon(name, icon):
+    if icon is not None and icon.size:
+        ICONS.mkdir(exist_ok=True)
+        cv2.imwrite(str(icon_path(name)), icon)
+
+
+def wallet(sct, lay):
+    return vis.read_money(lay.line(sct, "wallet_left", "wallet_right", 12))
+
+
+# ---------------------------------------------------------------- actions
+def search(sct, lay, name):
+    click(lay.pt("buy_tab"))
+    pause(0.4, 0.6)
+    type_into(lay.pt("search_box"), name)
+    click(lay.pt("search_button"))
+    time.sleep(1.8)
+    return read_results(sct, lay, icons=True)
+
+
+def buy(sct, lay, pick, live):
+    """Buy one pick from trade_script.scan_flips. Returns True if something was bought."""
+    name, qty, most = pick["name"], pick["qty"], pick["most"]
+    print(f"\n[Buy] {qty} x {name}, pay at most {ts.money(most)} each")
+    rows = search(sct, lay, name)
+    row = best_row(rows, name)
+    if not row:
+        print(f"   Not found in the results (read: {[r[1] for r in rows[:6]]}). Skipped.")
+        return False
+    _, read_name, price, centre, icon = row
+    save_icon(name, icon)
+    if price is None or price > most:
+        print(f"   Cheapest now {ts.money(price) if price else '?'} > limit {ts.money(most)}. Skipped: the dip is over.")
+        return False
+    click(centre)
+    time.sleep(1.2)
+    if stopped():
+        return False
+    type_into(lay.pt("buy_qty_box"), qty)
+    time.sleep(0.8)
+    total = vis.read_money(lay.line(sct, "buy_total_left", "buy_total_right"))
+    if total is None:
+        print("   Could not read the total price. Skipped (never buy blind).")
+        return False
+    if total > most * qty:
+        print(f"   Total {ts.money(total)} for {qty} is over {ts.money(most * qty)}: the cheap ones ran out. Skipped.")
+        return False
+    if not live:
+        print(f"   PRACTICE: would buy {qty} for {ts.money(total)} ({ts.money(total / qty)} each). Run with --live to buy.")
+        return False
+    click(lay.pt("buy_button"))
+    time.sleep(1.0)
+    if lay.has("buy_confirm"):
+        click(lay.pt("buy_confirm"))
+        time.sleep(1.2)
+    ts.bought(name, qty, total, pick["target"],
+              (pick["target"] * (1 - ts.AH_CUT) - ts.FLIP_DEPOSIT * pick["vendor"]) * qty - total)
+    print(f"   BOUGHT {qty} x {name} for {ts.money(total)}. Collect it at a mailbox; the bot lists it when it is in your bags.")
+    if lay.has("buy_back"):
+        click(lay.pt("buy_back"))
+    return True
+
+
+def find_in_bags(sct, lay, name):
+    icon = cv2.imread(str(icon_path(name)))
+    if icon is None:
+        search(sct, lay, name)                      # learn what the item looks like from the Buy tab
+        icon = cv2.imread(str(icon_path(name)))
+        if icon is None:
+            return None
+    (x1, y1), (x2, y2) = lay.pt("bag_tl"), lay.pt("bag_br")
+    area = grab(sct, x1, y1, x2 - x1, y2 - y1)
+    hit = vis.find_icon(area, icon)
+    return (x1 + hit[0], y1 + hit[1]) if hit else None
+
+
+def sell(sct, lay, trade, live):
+    """List one open trade from trades.json. Returns True if it was listed."""
+    name, left = trade["item"], trade["left"]
+    spot = find_in_bags(sct, lay, name)
+    if not spot:
+        print(f"[Sell] {name}: not in your bags (collect it from the mailbox). Skipped for now.")
+        return False
+    print(f"\n[Sell] {left} x {name}")
+    click(lay.pt("sell_tab"))
+    time.sleep(0.6)
+    drag(spot, lay.pt("sell_slot"))
+    time.sleep(1.5)
+    sx, sy = lay.pt("sell_slot")
+    shown = vis.read_name(grab(sct, sx + 30, sy - 14, 280, 28))
+    if not vis.name_matches(shown, name):
+        print(f"   The slot shows '{shown}', not {name}. Skipped.")
+        return False
+    live_price = vis.read_money(lay.line(sct, "sell_list_left", "sell_list_right"))
+    if live_price is None:
+        print("   Could not read the cheapest price. Skipped.")
+        return False
+    price, why = ts.list_price(trade, live_price)
+    if not price:
+        print(f"   Wait: {why}.")
+        return False
+    type_into(lay.pt("sell_qty_box"), left)
+    type_into(lay.pt("sell_gold"), price // 10000)
+    type_into(lay.pt("sell_silver"), price // 100 % 100)
+    type_into(lay.pt("sell_copper"), price % 100)
+    print(f"   Cheapest now {ts.money(live_price)}, listing at {ts.money(price)} each, {ts.money(price * left)} in total.")
+    if not live:
+        print("   PRACTICE: would press Create Auction. Run with --live to list.")
+        return False
+    click(lay.pt("sell_create"))
+    time.sleep(1.2)
+    led = ts.read_ledger()
+    for p in led:
+        if p["id"] == trade["id"]:
+            p["listed_t"], p["listed_price"] = time.time(), price
+    ts.write_ledger(led)
+    print("   LISTED. When it sells, record it with:  python trade_script.py sold "
+          f"{trade['id']} <qty> <price>")
+    return True
+
+
+# ---------------------------------------------------------------- loop
+def toggle():
+    global running
+    running = not running
+    print(f"\n[{'START' if running else 'PAUSE'}] ({TOGGLE_KEY.upper()} to {'pause' if running else 'start'})")
+
+
+def quit_bot():
+    global quitting, running
+    quitting, running = True, False
+    print("\n[QUIT]")
+
+
+def run(live):
+    lay = load_layout()
+    cfg = json.loads(ts.SETTINGS.read_text(encoding="utf-8")) if ts.SETTINGS.exists() else {"gold": 0}
+    keyboard.add_hotkey(TOGGLE_KEY, toggle)
+    keyboard.add_hotkey(QUIT_KEY, quit_bot)
+    print(f"Auction house bot ({'LIVE: really buys and lists' if live else 'PRACTICE: no Buy / Create Auction clicks'})")
+    print(f"Open the auction house and your bags, then press {TOGGLE_KEY.upper()}. {QUIT_KEY.upper()} quits.")
+    last_scan = 0.0
+    with mss.mss() as sct:
+        while not quitting:
+            if not running:
+                time.sleep(0.2)
+                continue
+            if not lay.locate(sct):
+                print("[Wait] Auction house window not found. Open it (talk to the auctioneer).")
+                time.sleep(5)
+                continue
+            gold = wallet(sct, lay) or cfg.get("gold") or 0
+            # 1) list what is waiting in the bags
+            for t in [p for p in ts.read_ledger() if p["left"]]:
+                if stopped():
+                    break
+                if time.time() - t.get("listed_t", 0) >= RELIST_AFTER:
+                    sell(sct, lay, t, live)
+            # 2) once an hour, buy new dips
+            if not stopped() and time.time() - last_scan >= SCAN_EVERY:
+                last_scan = time.time()
+                print(f"\n[Scan] gold {ts.money(gold)}: looking for dips...")
+                try:
+                    picks = ts.scan_flips(gold, MAX_BUYS_PER_SCAN, fresh=True)
+                except SystemExit as e:
+                    print(f"[Scan] {e}")
+                    picks = []
+                for p in picks:
+                    if stopped():
+                        break
+                    buy(sct, lay, p, live)
+            end = time.time() + IDLE_SLEEP
+            while time.time() < end and not stopped():
+                time.sleep(0.2)
+
+
+# ---------------------------------------------------------------- calibrate / check
+def calibrate():
+    print("Calibration. Open the auction house (Buy tab) and your bags.")
+    print("For each step: put the mouse on the spot, press F8. F9 skips an optional step. Esc cancels.\n")
+    points = {}
+    with mss.mss() as sct:
+        for key, text, required in STEPS:
+            print(f"-> {text}" + ("" if required else "  [optional]"))
+            while True:
+                ev = keyboard.read_event(suppress=False)
+                if ev.event_type != "down":
+                    continue
+                if ev.name == "esc":
+                    sys.exit("Cancelled. Nothing saved.")
+                if ev.name == "f9" and not required:
+                    print("   skipped")
+                    break
+                if ev.name == "f8":
+                    x, y = mouse.position
+                    points[key] = [int(x), int(y)]
+                    print(f"   saved ({x}, {y})")
+                    if key == "anchor":
+                        box = [int(x) - 40, int(y) - 11, 80, 22]
+                        cv2.imwrite(str(ANCHOR), grab(sct, *box))
+                        anchor_box = box
+                    break
+    LAYOUT.write_text(json.dumps({"points": points, "anchor_box": anchor_box}, indent=2), encoding="utf-8")
+    print(f"\nSaved to {LAYOUT.name}. Next: python ah_bot.py check")
+
+
+def check():
+    lay = load_layout()
+    with mss.mss() as sct:
+        if not lay.locate(sct):
+            sys.exit("Auction house window not found on screen.")
+        print(f"Window found (moved {lay.dx:+d}, {lay.dy:+d} px since calibration). Gold: {ts.money(wallet(sct, lay) or 0)}")
+        for i, name, price, _, _ in read_results(sct, lay):
+            print(f"  row {i + 1:>2}: {vis.money_str(price):>10}  {name}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Clicks the auction house to buy dips and list them again.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("calibrate", help="show the bot where the buttons are")
+    sub.add_parser("check", help="read the open AH window, no clicks")
+    r = sub.add_parser("run", help="buy and list in a loop (F10 start/pause, F12 quit)")
+    r.add_argument("--live", action="store_true", help="really press Buy and Create Auction")
+    a = ap.parse_args()
+    {"calibrate": calibrate, "check": check}.get(a.cmd, lambda: run(a.live))()
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    main()
