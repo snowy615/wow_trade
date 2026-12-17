@@ -132,6 +132,10 @@ def money_str(copper):
 
 
 # ---------------------------------------------------------------- names
+def normalise_name(t):
+    return re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()
+
+
 def read_name(bgr):
     """OCR an item name: grey, inverted and enlarged reads best for WoW's font."""
     if bgr is None or bgr.size == 0:

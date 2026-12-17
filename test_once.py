@@ -16,8 +16,11 @@ Press F6 again at any time to stop. 5 second countdown before Buy and before Cre
 """
 
 import json
+import re
 import sys
 import time
+
+import cv2
 
 import mss
 
@@ -29,8 +32,10 @@ import trade_script as ts
 MAX_PRICE = 2                  # copper: the most this test will pay for one item
 CANDIDATES = 5
 RESULT = bot.HERE / "test_once_result.json"
+ICONS = bot.HERE / "icons"
 bot.COUNTDOWN = 5
-SELL_ONLY = "--sell-only" in sys.argv    # skip buying: list one you already bought (e.g. after the mailbox)
+SELL_ONLY = "--sell-only" in sys.argv
+SELL_NAME = "Crafted Heavy Shot" if SELL_ONLY else None   # what the earlier test runs bought    # skip buying: list one you already bought (e.g. after the mailbox)
 
 steps = []
 
@@ -93,29 +98,73 @@ def act(text, pos):
     bot.click(pos)
 
 
+def screen_texts(sct, mon, mask_rect=None):
+    """Text on the whole game screen (auction house window blanked out): [(text, x1, y1, x2, y2)]."""
+    shot = ah_ui.grab(sct, mon["left"], mon["top"], mon["width"], mon["height"])
+    if mask_rect:
+        l, t, w, h = mask_rect
+        shot[max(0, t - mon["top"]):t - mon["top"] + h, max(0, l - mon["left"]):l - mon["left"] + w] = 0
+    res, _ = vis.ocr()(shot)
+    out = []
+    for box, txt, sc in res or []:
+        if float(sc) >= 0.5:
+            xs, ys = [q[0] for q in box], [q[1] for q in box]
+            out.append((str(txt), mon["left"] + min(xs), mon["top"] + min(ys), mon["left"] + max(xs), mon["top"] + max(ys)))
+    return shot, out
+
+
 def find_in_bags(sct, win, icon, name):
     """
-    Find the item in the bags. Icon matching gives a few places that look like it; the mouse
-    then hovers each one and the tooltip must show the item's name before anything is clicked.
+    Find the item in the open bags, never anywhere else:
+      1. read the screen and find the bag window by its title (e.g. 'Combined Backpack'),
+      2. inside it, list the slots that look like the item's icon,
+      3. hover each; only a NEW tooltip line (not text that was already on screen) with the
+         item's name counts. Nothing is clicked here.
     """
     mon = win.mon
-    shot = ah_ui.grab(sct, mon["left"], mon["top"], mon["width"], mon["height"])
-    l, t, w, h = win.rect()
-    shot[max(0, t - mon["top"]):t - mon["top"] + h, max(0, l - mon["left"]):l - mon["left"] + w] = 0
-    for (x, y), score in vis.icon_candidates(shot, icon, n=6, min_score=0.5):
-        sx, sy = mon["left"] + x, mon["top"] + y
+    shot, base = screen_texts(sct, mon, win.rect())
+    title = next((t for t in base if re.search(r"backpack|^bags?$|inventory", t[0], re.I)), None)
+    if not title:
+        print("   no bag window on screen (looked for a title like 'Backpack'). Open your bags.", flush=True)
+        return None
+    _, x1, y1, x2, y2 = title
+    bx1, bx2 = max(mon["left"], int(x1) - 190), min(mon["left"] + mon["width"], int(x2) + 190)
+    by1, by2 = int(y2) + 4, min(mon["top"] + mon["height"], int(y2) + 420)
+    area = shot[by1 - mon["top"]:by2 - mon["top"], bx1 - mon["left"]:bx2 - mon["left"]]
+    seen = {vis.normalise_name(t[0]) for t in base}
+    for (x, y), score in vis.icon_candidates(area, icon, n=6, min_score=0.72):
+        sx, sy = bx1 + x, by1 + y
         bot.move_to((sx, sy))
-        time.sleep(0.7)
-        x1, y1 = max(mon["left"], sx - 520), max(mon["top"], sy - 420)
-        x2 = min(mon["left"] + mon["width"], sx + 470)
-        y2 = min(mon["top"] + mon["height"], sy + 320)
-        res, _ = vis.ocr()(ah_ui.grab(sct, x1, y1, x2 - x1, y2 - y1))
-        texts = [str(r[1]) for r in res or [] if float(r[2]) >= 0.5]
-        hit = next((tx for tx in texts if vis.name_matches(tx, name)), None)
-        print(f"   hover ({sx},{sy}) look-alike {score:.2f}: " + (f"tooltip says '{hit}'" if hit else "not it"), flush=True)
+        time.sleep(0.8)
+        rx1, ry1 = max(mon["left"], sx - 560), max(mon["top"], sy - 460)
+        rx2, ry2 = min(mon["left"] + mon["width"], sx + 480), min(mon["top"] + mon["height"], sy + 300)
+        crop = ah_ui.grab(sct, rx1, ry1, rx2 - rx1, ry2 - ry1)
+        l, t, w, h = win.rect()                                  # never read the auction house list as a tooltip
+        crop[max(0, t - ry1):max(0, t - ry1 + h), max(0, l - rx1):max(0, l - rx1 + w)] = 0
+        res, _ = vis.ocr()(crop)
+        new = [str(r[1]) for r in res or [] if float(r[2]) >= 0.5 and vis.normalise_name(str(r[1])) not in seen]
+        hit = next((tx for tx in new if vis.name_matches(tx, name)), None)
+        print(f"   hover bag slot ({sx},{sy}) look-alike {score:.2f}: " + (f"tooltip says '{hit}'" if hit else "not it"),
+              flush=True)
         if hit:
             return sx, sy
     return None
+
+
+def load_icon(name):
+    return cv2.imread(str(ICONS / (vis.normalise_name(name).replace(" ", "_") + ".png")))
+
+
+def save_detail_icon(sct, win, name):
+    """On the buy screen the item's big round icon sits left of its name: keep the middle of it."""
+    t = win.find(re.escape(name.split(" (")[0]), above=win.bottom_tabs_y)
+    if not t:
+        return
+    s = win.scale
+    cx, cy = t.x1 - int(41 * s), t.cy
+    img = ah_ui.grab(sct, cx - int(16 * s), cy - int(16 * s), int(32 * s), int(32 * s))
+    ICONS.mkdir(exist_ok=True)
+    cv2.imwrite(str(ICONS / (vis.normalise_name(name).replace(" ", "_") + ".png")), img)
 
 
 def main():
@@ -141,78 +190,84 @@ def main():
 
         # 2. Buy tab, search, buy one
         win.read()
-        tab = win.tab("Buy")
-        act("click Buy tab", (tab.cx, tab.cy) if tab else (win.tx - int(608 * s), win.ty + int(550 * s)))
+        tab = win.tab("Sell" if SELL_ONLY else "Buy")
+        act("click Sell tab" if SELL_ONLY else "click Buy tab", (tab.cx, tab.cy) if tab else
+            (win.tx - int((535 if SELL_ONLY else 608) * s), win.ty + int(550 * s)))
         time.sleep(0.8)
         win.read()
         lay = win.browse_layout()
-        if not lay:
+        if not lay and not SELL_ONLY:
             fail("find Search box and result list", "labels Price/Name/Available/Search not found", win)
         gold_before = win.wallet()
         log("read gold", gold_before is not None, ts.money(gold_before or 0))
 
-        p = picks[0]
-        name = p["name"]
-        print(f"\n========== BUY: {name} (price data says {ts.money(p['ask'])}) ==========", flush=True)
-        print(f"[Buy 1/5] Type '{name}' into the Search box", flush=True)
-        old = [r[1] for r in win.results(lay)]
-        bot.type_into(lay["search_box"], name)
-        print("[Buy 2/5] Click the Search button and wait for the results", flush=True)
-        act("click Search", lay["search_button"])
-        rows = wait_for_results(win, lay, name, old)
-        print("   results: " + ("; ".join(f"{r[1]} = {vis.money_str(r[2])}" for r in rows[:8]) or "(none)"), flush=True)
-        row = bot.best_row(rows, name)
-        if not row:
-            fail("search", f"'{name}' is not in the results", win, "not_in_results")
-        _, read_name, price, centre, icon = row
-        if price is None or price > MAX_PRICE:
-            fail("search", f"'{read_name}' costs {vis.money_str(price)} now, over the {MAX_PRICE}c test limit", win)
-        log("search", True, f"found '{read_name}', cheapest {vis.money_str(price)}")
-
         if SELL_ONLY:
-            print("   --sell-only: not buying; selling one you already have", flush=True)
-            bought = (name, price, icon)
+            name = SELL_NAME or picks[0]["name"]
+            print(f"\n--sell-only: not searching or buying; listing one {name} you already have", flush=True)
+            bought = (name, picks[0]["ask"] if not SELL_NAME else 2, None)
         else:
-            print(f"[Buy 3/5] Click '{read_name}' in the results", flush=True)
-            act(f"select '{read_name}'", centre)
-            time.sleep(1.5)
-            win.read()
-            win.dump("after_selecting_item")
-            print("   screen now shows: " + win.texts_str(), flush=True)
+            p = picks[0]
+            name = p["name"]
+            print(f"\n========== BUY: {name} (price data says {ts.money(p['ask'])}) ==========", flush=True)
+            print(f"[Buy 1/5] Type '{name}' into the Search box", flush=True)
+            old = [r[1] for r in win.results(lay)]
+            bot.type_into(lay["search_box"], name)
+            print("[Buy 2/5] Click the Search button and wait for the results", flush=True)
+            act("click Search", lay["search_button"])
+            rows = wait_for_results(win, lay, name, old)
+            print("   results: " + ("; ".join(f"{r[1]} = {vis.money_str(r[2])}" for r in rows[:8]) or "(none)"), flush=True)
+            row = bot.best_row(rows, name)
+            if not row:
+                fail("search", f"'{name}' is not in the results", win, "not_in_results")
+            _, read_name, price, centre, icon = row
+            if price is None or price > MAX_PRICE:
+                fail("search", f"'{read_name}' costs {vis.money_str(price)} now, over the {MAX_PRICE}c test limit", win)
+            log("search", True, f"found '{read_name}', cheapest {vis.money_str(price)}")
 
-            print("[Buy 4/5] Set quantity 1 and read the total", flush=True)
-            qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
-            if qty:
-                bot.type_into((qty.x2 + int(84 * s), qty.cy), 1)
-                time.sleep(0.8)
-                win.read()
+            if SELL_ONLY:
+                print("   --sell-only: not buying; selling one you already have", flush=True)
+                bought = (name, price, icon)
             else:
-                print("   no Quantity box on this screen; buying the default amount", flush=True)
-            total_lbl = win.find(r"^Total", above=win.bottom_tabs_y)
-            total = None
-            if total_lbl:
-                total = vis.read_money(ah_ui.grab(sct, total_lbl.x2 + 4, total_lbl.cy - int(10 * s), int(220 * s), int(20 * s)))
-            buy_btn = win.find(r"^(Buy( ?Now| ?out| ?It)?|Purchase)$", above=win.bottom_tabs_y - int(10 * s), pick="last")
-            if not buy_btn:
-                fail("buy", "no Buy / Buy Now button after selecting the item", win, "no_buy_button")
-            if total is None:
-                fail("buy", "no readable Total price on the buy screen; not buying blind", win, "no_total")
-            if total > MAX_PRICE:
-                fail("buy", f"total {vis.money_str(total)} is over {MAX_PRICE}c; not buying", win)
-
-            print(f"[Buy 5/5] Press '{buy_btn.text}' (total {vis.money_str(total)})", flush=True)
-            bot.countdown(f"BUYING 1 x {read_name} for {vis.money_str(total)}")
-            act(f"click '{buy_btn.text}'", (buy_btn.cx, buy_btn.cy))
-            time.sleep(1.5)
-            before = {t.text for t in win.texts}
-            win.read()
-            confirm = win.find(r"^(Confirm|Accept|Yes|Okay|OK|Buy Now|Purchase)$")
-            if confirm and confirm.text not in before:
-                act(f"click '{confirm.text}' to confirm", (confirm.cx, confirm.cy))
+                print(f"[Buy 3/5] Click '{read_name}' in the results", flush=True)
+                act(f"select '{read_name}'", centre)
                 time.sleep(1.5)
-            win.read()
-            win.dump("after_buying")
-            bought = (name, total, icon)
+                win.read()
+                win.dump("after_selecting_item")
+                print("   screen now shows: " + win.texts_str(), flush=True)
+
+                print("[Buy 4/5] Set quantity 1 and read the total", flush=True)
+                qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
+                if qty:
+                    bot.type_into((qty.x2 + int(84 * s), qty.cy), 1)
+                    time.sleep(0.8)
+                    win.read()
+                else:
+                    print("   no Quantity box on this screen; buying the default amount", flush=True)
+                total_lbl = win.find(r"^Total", above=win.bottom_tabs_y)
+                total = None
+                if total_lbl:
+                    total = vis.read_money(ah_ui.grab(sct, total_lbl.x2 + 4, total_lbl.cy - int(10 * s), int(220 * s), int(20 * s)))
+                buy_btn = win.find(r"^(Buy( ?Now| ?out| ?It)?|Purchase)$", above=win.bottom_tabs_y - int(10 * s), pick="last")
+                if not buy_btn:
+                    fail("buy", "no Buy / Buy Now button after selecting the item", win, "no_buy_button")
+                if total is None:
+                    fail("buy", "no readable Total price on the buy screen; not buying blind", win, "no_total")
+                if total > MAX_PRICE:
+                    fail("buy", f"total {vis.money_str(total)} is over {MAX_PRICE}c; not buying", win)
+
+                print(f"[Buy 5/5] Press '{buy_btn.text}' (total {vis.money_str(total)})", flush=True)
+                bot.countdown(f"BUYING 1 x {read_name} for {vis.money_str(total)}")
+                act(f"click '{buy_btn.text}'", (buy_btn.cx, buy_btn.cy))
+                time.sleep(1.5)
+                before = {t.text for t in win.texts}
+                win.read()
+                confirm = win.find(r"^(Confirm|Accept|Yes|Okay|OK|Buy Now|Purchase)$")
+                if confirm and confirm.text not in before:
+                    act(f"click '{confirm.text}' to confirm", (confirm.cx, confirm.cy))
+                    time.sleep(1.5)
+                win.read()
+                win.dump("after_buying")
+                bought = (name, total, icon)
         name, paid, icon = bought
 
         # 3. gold went down?
@@ -228,6 +283,9 @@ def main():
 
         # 4. list it again at the same price
         print(f"\n========== SELL: {name} at {ts.money(max(1, paid))} ==========", flush=True)
+        icon = load_icon(name)
+        if icon is None:
+            fail("find item in bags", f"no saved picture of {name} (icons folder); buy one with the full test first")
         spot = find_in_bags(sct, win, icon, name)
         if not spot:
             print(f"\n{name} is not in your bags: auction house purchases go to the MAILBOX.", flush=True)
@@ -259,13 +317,13 @@ def main():
             hit = [t.text for t in win.texts if t.cx < mid and vis.name_matches(t.text, name)]
             return hit[0] if hit else None
 
-        print(f"[Sell 1/3] Drag {name} from the bags ({spot}) into the Sell slot ({slot})", flush=True)
-        bot.drag(spot, slot)
+        print(f"[Sell 1/3] Right-click {name} in the bags ({spot}) to put it in the Sell slot", flush=True)
+        bot.click(spot, bot.Button.right)
         time.sleep(1.2)
         shown = item_in_slot()
         if not shown:
-            print("   the drag did not place it; trying a right-click on the item in the bags", flush=True)
-            bot.click(spot, bot.Button.right)
+            print(f"   right-click did not place it; dragging it onto the slot at {slot} instead", flush=True)
+            bot.drag(spot, slot)
             time.sleep(1.2)
             shown = item_in_slot()
         if not shown:
