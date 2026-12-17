@@ -238,7 +238,7 @@ def main():
                 print("[Buy 4/5] Set quantity 1 and read the total", flush=True)
                 qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
                 if qty:
-                    bot.type_into((qty.x2 + int(84 * s), qty.cy), 1)
+                    bot.type_into((qty.x2 + int(84 * s), qty.cy), 1, clear=6)
                     time.sleep(0.8)
                     win.read()
                 else:
@@ -334,10 +334,10 @@ def main():
         log("put item in the Sell slot", True, shown)
         unit = max(1, paid)
         print(f"[Sell 2/3] Quantity 1, unit price {ts.money(unit)}", flush=True)
-        bot.type_into(sl["qty_box"], 1)
-        bot.type_into(sl["gold"], unit // 10000)
-        bot.type_into(sl["silver"], unit // 100 % 100)
-        bot.type_into(sl["copper"], unit % 100)
+        bot.type_into(sl["qty_box"], 1, clear=6)
+        bot.type_into(sl["gold"], unit // 10000, clear=6)
+        bot.type_into(sl["silver"], unit // 100 % 100, clear=6)
+        bot.type_into(sl["copper"], unit % 100, clear=6)
         before_list = win.wallet()
         print("[Sell 3/3] Press Create Auction", flush=True)
         bot.countdown(f"LISTING 1 x {name} at {ts.money(unit)}")

@@ -32,7 +32,10 @@ import cv2
 import keyboard
 import mss
 import numpy as np
-from pynput.mouse import Button, Controller
+from pynput.mouse import Button
+
+import human
+from human import click, drag, move_to, type_into
 
 import ah_vision as vis
 import trade_script as ts
@@ -81,7 +84,7 @@ STEPS = [
     ("bag_br", "your open bags: the BOTTOM RIGHT corner of the slots", True),
 ]
 
-mouse = Controller()
+mouse = human.mouse
 running = False
 quitting = False
 
@@ -144,120 +147,11 @@ def grab(sct, left, top, width, height):
 
 
 # ---------------------------------------------------------------- input
-def _human(mean, sd, lo, hi):
-    return min(hi, max(lo, random.gauss(mean, sd)))
-
-
 def pause(lo=None, hi=None):
-    """Gap between actions: always about the same (~0.4 s) but never exactly equal."""
-    time.sleep(random.uniform(lo, hi) if lo is not None else _human(0.42, 0.07, 0.28, 0.6))
-
-
-def _ease(t):
-    # slow start, fast middle, slow finish, like a hand
-    return t * t * (3 - 2 * t)
-
-
-def move_to(target, speed=1.0):
-    """
-    Glide the mouse to target like a person: a gently curved path with a random bend,
-    small wobble, speed that eases in and out, and sometimes a tiny overshoot that is corrected.
-    """
-    x0, y0 = mouse.position
-    x1, y1 = float(target[0]), float(target[1])
-    dx, dy = x1 - x0, y1 - y0
-    dist = (dx * dx + dy * dy) ** 0.5
-    if dist < 2:
-        mouse.position = (int(x1), int(y1))
-        return
-    # one or two control points pushed sideways from the straight line
-    nx, ny = -dy / dist, dx / dist
-    bend = random.uniform(0.08, 0.22) * dist * random.choice((-1, 1))
-    c1 = (x0 + dx * random.uniform(0.2, 0.4) + nx * bend, y0 + dy * random.uniform(0.2, 0.4) + ny * bend)
-    c2 = (x0 + dx * random.uniform(0.6, 0.8) + nx * bend * random.uniform(0.3, 0.9),
-          y0 + dy * random.uniform(0.6, 0.8) + ny * bend * random.uniform(0.3, 0.9))
-    overshoot = dist > 150 and random.random() < 0.35
-    end = (x1 + dx / dist * random.uniform(4, 10), y1 + dy / dist * random.uniform(4, 10)) if overshoot else (x1, y1)
-    duration = (0.18 + dist / random.uniform(1400, 2200)) / speed
-    steps = max(12, int(duration * 120))
-    wobble = random.uniform(0.4, 1.2)
-    for i in range(1, steps + 1):
-        t = _ease(i / steps)
-        u = 1 - t
-        bx = u ** 3 * x0 + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t ** 3 * end[0]
-        by = u ** 3 * y0 + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t ** 3 * end[1]
-        if i < steps:
-            bx += random.gauss(0, wobble)
-            by += random.gauss(0, wobble)
-        mouse.position = (int(round(bx)), int(round(by)))
-        time.sleep(duration / steps * random.uniform(0.7, 1.3))
-    if overshoot:                                   # notice the overshoot and settle back on the target
-        time.sleep(random.uniform(0.05, 0.12))
-        for i in range(1, 7):
-            t = _ease(i / 6)
-            mouse.position = (int(round(end[0] + (x1 - end[0]) * t)), int(round(end[1] + (y1 - end[1]) * t)))
-            time.sleep(random.uniform(0.01, 0.025))
-    mouse.position = (int(round(x1)), int(round(y1)))
-
-
-def click(pos, button=Button.left):
-    x, y = pos
-    move_to((x + random.uniform(-2.5, 2.5), y + random.uniform(-1.5, 1.5)))
-    time.sleep(_human(0.13, 0.03, 0.07, 0.2))      # settle on the button before pressing
-    mouse.press(button)
-    time.sleep(_human(0.08, 0.015, 0.05, 0.12))    # a real click is held for a moment
-    mouse.release(button)
-    pause()
-
-
-def drag(src, dst):
-    move_to(src)
-    pause(0.12, 0.25)
-    mouse.press(Button.left)
-    pause(0.12, 0.22)
-    move_to(dst, speed=0.8)
-    pause(0.1, 0.2)
-    mouse.release(Button.left)
-    pause()
-
-
-def _type_key(ch):
-    """One key the way a finger presses it: shift first for capitals, key held for a moment."""
-    if not (ch.isascii() and (ch.isalnum() or ch == " ")):
-        keyboard.write(ch)                        # symbols such as ( : - use the layout's own shift handling
-        return
-    shift = ch.isupper()
-    if shift:
-        keyboard.press("shift")
-        time.sleep(_human(0.05, 0.01, 0.03, 0.08))
-    keyboard.press(ch.lower())
-    time.sleep(_human(0.07, 0.015, 0.04, 0.11))
-    keyboard.release(ch.lower())
-    if shift:
-        time.sleep(_human(0.03, 0.01, 0.01, 0.05))
-        keyboard.release("shift")
-
-
-def type_into(pos, text):
-    """
-    Click an edit box, clear it and type like a person: about 4-5 keys a second, each key held
-    briefly, small random gaps, a slightly longer gap between words.
-    """
-    click(pos)
-    time.sleep(_human(0.25, 0.05, 0.15, 0.4))
-    keyboard.press_and_release("end")
-    time.sleep(_human(0.12, 0.03, 0.06, 0.2))
-    for _ in range(30):                           # clear what is there (WoW has no reliable select-all)
-        keyboard.press_and_release("backspace")
-        time.sleep(_human(0.035, 0.008, 0.02, 0.05))
-    time.sleep(_human(0.3, 0.06, 0.18, 0.45))
-    for ch in str(text):
-        _type_key(ch)
-        gap = _human(0.16, 0.04, 0.08, 0.28)
-        if ch == " ":
-            gap += _human(0.12, 0.05, 0.0, 0.3)
-        time.sleep(gap)
-    pause()
+    if lo is not None:
+        time.sleep(random.uniform(lo, hi))
+    else:
+        human.think()
 
 
 def stopped():
