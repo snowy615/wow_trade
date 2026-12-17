@@ -8,12 +8,13 @@ no screen reading. You place the trades yourself.
 Needs Python 3.9+ and nothing else. On Windows, double-click start_trade_finder.bat
 for a menu. Or type commands:
 
-  python trade_script.py scan --gold 500 --professions Leatherworking Mining
-  python trade_script.py watch --gold 500 --professions Leatherworking
+  python trade_script.py scan --gold 7g99s                       (buy and resell)
+  python trade_script.py scan --gold 7g99s --professions Mining  (craft and sell)
+  python trade_script.py watch --gold 7g99s
   python trade_script.py bought "Mystic Thick Armor Kit" 20 9g40s
   python trade_script.py sold 1 20 58s
   python trade_script.py status
-  python trade_script.py backtest
+  python trade_script.py backtest --gold 8
 
 Prices: https://auctionhouse.tk.gg (free hourly data from Blizzard's API).
 """
@@ -21,6 +22,7 @@ Prices: https://auctionhouse.tk.gg (free hourly data from Blizzard's API).
 import argparse
 import json
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -47,6 +49,14 @@ SMALL_PER_TRADE = 0.25       # ...or 25% if you have under 100 gold, or nothing 
 MAX_DEPLOYED = 0.60          # at most 60% of your gold tied up at once
 MAX_LOSS = 0.15              # stop suggesting trades once 15% of your gold is lost
 MAX_SNAPSHOT_AGE_H = 2.5     # refuse to trade on older prices
+
+# Buy and resell (no crafting)
+FLIP_MARGIN = 0.10           # expected profit after all fees
+FLIP_PRICES = (20, 5000)     # only items from 20 copper to 50 silver each
+FLIP_MIN_SOLD = 500          # must sell at least 500 a day
+FLIP_LOOKBACK = 72           # hours used to work out the normal price
+FLIP_HOLD = 72               # hours to wait for the normal price before cutting the loss
+FLIP_DEPOSIT = 0.15          # an 8 Hours listing costs about 15% of vendor value
 
 # These can only be made once per cooldown, so they are always suggested one at a time.
 COOLDOWN = re.compile(r"^(Transmute|Mooncloth$|Cured Rugged Hide$|Refined Deeprock Salt$)")
@@ -162,6 +172,28 @@ def net_profit(unit_cost, target, vendor_value):
     return target * (1 - AH_CUT) - unit_cost - DEPOSIT * vendor_value
 
 
+def flip_target(asks, sold24):
+    """The price a dipped item should return to, from its hourly history, or None to stay out.
+
+    asks: cheapest price for each past hour, oldest first, not counting the current hour.
+    """
+    recent = [a for a in asks[-FLIP_LOOKBACK:] if a]
+    sold = [v or 0 for v in sold24]
+    if len(asks) < FLIP_LOOKBACK or len(recent) < FLIP_LOOKBACK * 0.9:
+        return None
+    if sum(1 for v in sold if v) < 18 or sum(sold) < FLIP_MIN_SOLD:
+        return None
+    if statistics.median(recent[-24:]) < statistics.median(recent[:-24]) * 0.97:
+        return None                           # falling for a while: not a dip, so stay out
+    last_two_days = sorted(recent[-48:])
+    return min(statistics.median(recent), last_two_days[int(0.4 * len(last_two_days))]) * 0.99
+
+
+def flip_limit(target, vendor_value):
+    """The most to pay for one and still make FLIP_MARGIN after the cut and one deposit."""
+    return (target * (1 - AH_CUT) - FLIP_DEPOSIT * vendor_value) / (1 + FLIP_MARGIN)
+
+
 def walk_book(book, qty):
     """Real cost of buying qty units, cheapest first. None if there are not enough."""
     cost, left, top = 0, qty, 0
@@ -236,27 +268,82 @@ def confirm(pick, vendor, names, gold):
                 margin=profit / unit, hours=units / max(1, pick["sold"] * 0.10) * 24)
 
 
-def scan(gold, professions, limit, fresh=False, skip=()):
-    picks = []
+def open_market(gold, fresh):
+    """Show the budget and load prices. Returns (items, room, held), or None if trading should stop."""
     led = read_ledger()
     realised, tied = totals(led)
     if realised < -gold * MAX_LOSS:
         print(f"STOP: you have lost {money(-realised)}, over the {MAX_LOSS:.0%} limit. No new trades.")
-        return picks
-    room = gold * MAX_DEPLOYED - tied
+        return None
+    room = max(0, gold * MAX_DEPLOYED - tied)
     items, t = load_market(fresh)
     age = (time.time() - t) / 3600
     print(f"\nPrices from {time.strftime('%a %H:%M', time.localtime(t))} ({age * 60:.0f} min old). "
-          f"Gold {money(gold)}, tied up {money(tied)}, free for new trades {money(max(0, room))}.")
+          f"Gold {money(gold)}, tied up {money(tied)}, free for new trades {money(room)}.")
     if age > MAX_SNAPSHOT_AGE_H:
         print("These prices are too old to trade on. Try again later.")
+        return None
+    return items, room, {p["item"].lower() for p in led if p["left"]}
+
+
+def scan_flips(gold, limit, fresh=False):
+    """Find cheap, busy items that have just dropped well below their normal price."""
+    market = open_market(gold, fresh)
+    if not market:
+        return []
+    items, room, held = market
+    dips = []
+    for i in items.values():
+        asks = [a for a in i["asks24"][:-1] if a]
+        if i["gear"] or not i["ask"] or not FLIP_PRICES[0] <= i["ask"] <= FLIP_PRICES[1] or len(asks) < 18:
+            continue
+        drop = i["ask"] / statistics.median(asks)
+        if drop <= 0.90 and sum(v or 0 for v in i["sold24"]) >= FLIP_MIN_SOLD and i["name"].lower() not in held:
+            dips.append((drop, i))
+    dips.sort(key=lambda x: x[0])
+    picks = []
+    for _, i in dips[:30]:                    # only these need their full history
+        d = load_history(i["id"], 96, 0.5)
+        time.sleep(0.5)
+        target = flip_target(d["series"]["ask"][:-1], i["sold24"])
+        if not target:
+            continue
+        most = int(flip_limit(target, i["vendor"]))
+        cheap = sum(units for price, units, *_ in d["book"] if price <= most)
+        ask = i["ask"] * (1 + SLIPPAGE)
+        qty = int(min(cheap * 0.25, sum(v or 0 for v in i["sold24"]) / 24 * VOLUME_SHARE,
+                      min(trade_cap(gold), room) / ask))
+        if ask > most or qty < 1 or (target * (1 - AH_CUT) - ask - FLIP_DEPOSIT * i["vendor"]) * qty < 50:
+            continue
+        picks.append(dict(name=i["name"], target=int(target), most=most, qty=qty, vendor=i["vendor"],
+                          est=(target * (1 - AH_CUT) - ask - FLIP_DEPOSIT * i["vendor"]) * qty, ask=i["ask"]))
+    picks.sort(key=lambda x: -x["est"])
+    chosen = []
+    for p in picks:
+        if p["qty"] * p["ask"] > room or len(chosen) >= limit:
+            continue
+        room -= p["qty"] * p["ask"]
+        chosen.append(p)
+        print(f"\n{len(chosen)}. Buy {p['qty']} x {p['name']}, now {money(p['ask'])}, pay at most {money(p['most'])} each")
+        print(f"     resell at {money(p['target'])} each, expected profit {money(p['est'])} after fees")
+    print("\nCheck the live price in game first: dips often close within an hour or two." if chosen
+          else "\nNo good dips right now. Not trading is the right call. New prices come about 17 minutes past each hour.")
+    return chosen
+
+
+def scan(gold, professions, limit, fresh=False, skip=()):
+    if not professions:
+        return scan_flips(gold, limit, fresh)
+    picks = []
+    market = open_market(gold, fresh)
+    if not market:
         return picks
+    items, room, held = market
     recipes, vendor, names = load_recipes()
     known = sorted({r["prof"] for r in recipes})
     bad = [p for p in professions if p.lower() not in {k.lower() for k in known}]
     if bad:
         raise SystemExit(f"Unknown profession: {', '.join(bad)}. Choose from: {', '.join(known)}")
-    held = {p["item"].lower() for p in led if p["left"]}
     shown, used = 0, set()
     for pick in find_crafts(items, recipes, vendor, professions, gold, skip)[: limit * 3]:
         name = pick["out"]["name"]
@@ -302,9 +389,10 @@ def totals(led):
     return realised, tied
 
 
-def bought(name, qty, cost):
+def bought(name, qty, cost, target=None, expected=None):
     led = read_ledger()
-    led.append(dict(id=len(led) + 1, item=name, qty=qty, left=qty, cost=cost, got=0, t=time.time()))
+    led.append(dict(id=len(led) + 1, item=name, qty=qty, left=qty, cost=cost, got=0, t=time.time(),
+                    target=target, expected=expected))
     write_ledger(led)
     print(f"Saved trade {len(led)}: {qty} x {name} for {money(cost)} in total. "
           f"Break-even is {money(cost / qty / (1 - AH_CUT))} each.")
@@ -323,6 +411,17 @@ def sold(trade_id, qty, price):
     print(f"Saved. Profit on these {qty}: {money(qty * (price * (1 - AH_CUT) - p['cost'] / p['qty']))} after the 5% cut.")
 
 
+def list_price(p, live):
+    """What to list at, given the cheapest price in game: (price, None), or (None, reason to wait)."""
+    floor, age = p["cost"] / p["qty"] / (1 - AH_CUT), (time.time() - p["t"]) / 3600
+    under = max(1, min(live - 1, int(live * 0.99)))
+    if p.get("target"):                       # a resale waits at its target, then cuts the loss
+        return (p["target"], None) if age < FLIP_HOLD else (min(p["target"], under), None)
+    if under < floor and age < 48:
+        return None, f"selling at {money(under)} loses gold; you need {money(floor)} to break even"
+    return under, None
+
+
 def status():
     led = read_ledger()
     if not led:
@@ -334,22 +433,26 @@ def status():
         if not p["left"]:
             continue
         unit, now = p["cost"] / p["qty"], (by_name.get(p["item"].lower()) or {}).get("ask")
-        age = (time.time() - p["t"]) / 3600
-        floor = unit / (1 - AH_CUT)
-        advice = "not listed now" if not now else (
-            f"list at {money(now * 0.99)}" if now * 0.99 >= floor else
-            "wait" if age < 48 else f"stuck: cut the loss at {money(now * 0.99)}")
-        print(f"{p['id']:>3}. {p['left']} x {p['item']}: cost {money(unit)} each, break-even {money(floor)}, "
-              f"cheapest now {money(now) if now else '-'}, held {age:.0f}h -> {advice}")
+        price, why = list_price(p, now) if now else (None, "not listed right now")
+        advice = f"list at {money(price)}" if price else f"wait: {why}"
+        if price and price < unit / (1 - AH_CUT):
+            advice += " (cut the loss)"
+        print(f"{p['id']:>3}. {p['left']} x {p['item']}: cost {money(unit)} each, "
+              f"break-even {money(unit / (1 - AH_CUT))}, cheapest now {money(now) if now else '-'}, "
+              f"held {(time.time() - p['t']) / 3600:.0f}h -> {advice}")
     realised, tied = totals(led)
     print(f"\nProfit so far {money(realised)}. Gold tied up {money(tied)}.")
+    done = [p for p in led if not p["left"] and p.get("expected") is not None]
+    if done:
+        print(f"Finished trades: {len(done)}, {sum(p['got'] > p['cost'] for p in done)} in profit. The algorithm expected "
+              f"{money(sum(p['expected'] for p in done))}; you made {money(sum(p['got'] - p['cost'] for p in done))}.")
 
 
 # ---------------------------------------------------------------- backtest
 def backtest(gold, professions, n_recipes, slip, share, delay, quiet=False, data=None):
     """Replay past prices hour by hour. Returns the result for each quarter of the history."""
     recipes, vendor, series, times = data or backtest_data(n_recipes)
-    if professions:
+    if professions and "all" not in professions:
         recipes = [r for r in recipes if r["prof"].lower() in {p.lower() for p in professions}]
     first = 24
     size = (len(times) - first) // 4
@@ -361,6 +464,83 @@ def backtest(gold, professions, n_recipes, slip, share, delay, quiet=False, data
         for i, (pnl, n, wins) in enumerate(results, 1):
             print(f"  period {i} (~{size / 24:.0f} days): {money(pnl):>14}  {n} trades, {wins} in profit")
     return results
+
+
+def flip_backtest(gold, slip, share, delay, data):
+    series, times = data
+    first = FLIP_LOOKBACK + 24
+    size = (len(times) - first) // 4
+    for w in range(4):
+        pnl, n, wins = flip_replay(series, first + w * size, first + (w + 1) * size, gold, slip, share, delay)
+        print(f"  period {w + 1} (~{size / 24:.0f} days): {money(pnl):>12}  {n} trades, {wins} in profit")
+
+
+def flip_data(n_items):
+    items, _ = load_market()
+    good = [i for i in items.values() if not i["gear"] and (i["vol24"] or 0) >= FLIP_MIN_SOLD
+            and FLIP_PRICES[0] <= i["value24"] / i["vol24"] <= FLIP_PRICES[1]]
+    good = sorted(good, key=lambda i: -i["value24"])[:n_items]
+    print(f"Loading 30 days of history for {len(good)} items (first run takes a few minutes)...")
+    raw = {}
+    for i in good:
+        before = time.time()
+        raw[i["id"]] = load_history(i["id"])["series"]
+        if time.time() - before > 0.15:
+            time.sleep(1)                     # be gentle with a free service
+    since = 1794737867000                     # sales were counted by a looser rule before this
+    times = sorted({t for s in raw.values() for t in s["t"] if t > since})
+    at = {t: n for n, t in enumerate(times)}
+    series = {}
+    for i in good:
+        ask, sold, depth = [None] * len(times), [0] * len(times), [0] * len(times)
+        s = raw[i["id"]]
+        for t, a, v, d in zip(s["t"], s["ask"], s["sold"], s["depth5"]):
+            if t in at and a:
+                ask[at[t]], sold[at[t]], depth[at[t]] = a, v or 0, d or 0
+        series[i["id"]] = (i["vendor"], ask, sold, depth)
+    return series, times
+
+
+def flip_replay(series, start, end, gold, slip, share, delay):
+    cash, pos, done, queue = gold, [], [], []
+    for h in range(start, end):
+        for p in pos[:]:
+            vendor, ask, sold, _ = series[p["id"]]
+            age = h - p["h"]
+            if age < 1 or not ask[h]:
+                continue
+            want = p["target"] if age <= FLIP_HOLD else min(p["target"], (p["last"] or ask[h]) * 0.99)
+            p["last"] = ask[h]
+            if age % 8 == 0:                  # each unsold 8 Hours listing loses its deposit
+                cash, p["got"] = cash - FLIP_DEPOSIT * vendor * p["qty"], p["got"] - FLIP_DEPOSIT * vendor * p["qty"]
+            if sold[h] and ask[h] >= want and p["qty"] <= sold[h] * share * 2:
+                got = p["qty"] * int(want) * (1 - AH_CUT)
+                cash, p["got"] = cash + got, p["got"] + got
+                pos.remove(p)
+                done.append(p)
+        ready, queue = [q for q in queue if q[0] <= h], [q for q in queue if q[0] > h]
+        for _, i, most, target in ready:
+            _, ask, sold, depth = series[i]
+            price = (ask[h] or 0) * (1 + slip)
+            if not price or price > most:
+                continue
+            qty = int(min(min(trade_cap(gold), cash - gold * (1 - MAX_DEPLOYED)) / price,
+                          depth[h] * 0.25, sum(sold[h - 24:h]) / 24 * share))
+            if qty >= 1 and (target * (1 - AH_CUT) - price) * qty >= 50:
+                cash -= qty * price
+                pos.append(dict(id=i, h=h, qty=qty, target=target, cost=qty * price, got=0.0, last=None))
+        busy = {p["id"] for p in pos} | {q[1] for q in queue}
+        for i, (vendor, ask, sold, _) in series.items():
+            if i in busy or not ask[h]:
+                continue
+            target = flip_target(ask[h - FLIP_LOOKBACK:h], sold[h - 23:h + 1])
+            if target and ask[h] <= flip_limit(target, vendor):
+                queue.append((h + delay, i, flip_limit(target, vendor), target))
+    for p in pos:                             # whatever is left is dumped 10% under the last price
+        got = p["qty"] * (p["last"] or 0) * 0.9 * (1 - AH_CUT)
+        cash, p["got"] = cash + got, p["got"] + got
+        done.append(p)
+    return cash - gold, len(done), sum(p["got"] > p["cost"] for p in done)
 
 
 def backtest_data(n_recipes):
@@ -486,6 +666,26 @@ def yes(prompt):
     return input(prompt + " (y/n): ").strip().lower().startswith("y")
 
 
+def flip_guide(p):
+    """Walk through one buy-and-resell trade on the Buy tab."""
+    print("\nOn the Buy tab:")
+    show_name(p["name"])
+    live = ask(f"   Price for ONE when buying {p['qty']}: ", parse_money)
+    if live > p["most"]:
+        print(f"\nSKIP THIS TRADE. The most you should pay is {money(p['most'])}. Buy nothing.")
+        return
+    net = p["target"] * (1 - AH_CUT) - FLIP_DEPOSIT * p["vendor"] - live
+    print(f"\nGOOD TO BUY. {p['qty']} at {money(p['most'])} or less each. "
+          f"Expected profit {money(net * p['qty'])} if it resells at {money(p['target'])}.")
+    qty = ask("How many did you buy? [Enter = none]: ", whole, 0)
+    if not qty:
+        print("Nothing saved.")
+        return
+    total = ask(f"Total spent [Enter = {money(live * qty)}]: ", parse_money, live * qty)
+    bought(p["name"], qty, total, p["target"], (p["target"] * (1 - AH_CUT) - FLIP_DEPOSIT * p["vendor"]) * qty - total)
+    print("Collect it from a mailbox, then choose 3 in the menu to list it.")
+
+
 def buy_guide(p, cfg):
     """Walk through one trade on the Buy tab, deciding from the live prices you read out."""
     r, out = p["recipe"], p["out"]
@@ -540,18 +740,20 @@ def sell_guide():
     if not p:
         print("That trade is not open.")
         return
-    floor = p["cost"] / p["qty"] / (1 - AH_CUT)
     live = ask("On the Sell tab, put the item in the slot. Top Unit Price in the list on the right: ", parse_money)
-    price = max(1, min(live - 1, int(live * 0.99)))
-    if price < floor and time.time() - p["t"] < 48 * 3600:
-        print(f"WAIT. Selling at {money(price)} loses gold; you need {money(floor)} to break even. Check again later.")
+    price, why = list_price(p, live)
+    if not price:
+        print(f"WAIT: {why}. Check again later.")
         return
-    if price < floor:
-        print("You have held this over 2 days, so take the small loss and free up the gold.")
+    if price < p["cost"] / p["qty"] / (1 - AH_CUT):
+        print("You have held this too long, so take the loss and free up the gold.")
+    elif price > live:
+        print("Others are cheaper right now. That is expected: yours sells once the price recovers.")
     print(f"\n   Quantity:    {p['left']}\n   Unit Price:  {boxes(price)}\n   Duration:    8 Hours\n"
           f"   Total Price should show {money(price * p['left'])}. If it does, press Create Auction.\n"
           f"   If it all sells you receive {money(price * p['left'] * (1 - AH_CUT))}. "
-          "When the gold arrives in your mailbox, choose 4.")
+          "When the gold arrives in your mailbox, choose 4.\n"
+          "   If it comes back unsold after 8 hours, choose 3 again for a new price.")
 
 
 def save_settings(cfg):
@@ -565,11 +767,13 @@ def choose_settings():
 
     def pick(text):
         nums = [int(x) for x in re.findall(r"\d+", text)]
+        if text == "0":
+            return []
         if not nums or any(not 1 <= n <= len(names) for n in nums):
             raise ValueError(f"type numbers from 1 to {len(names)}, e.g. 8 10")
         return [names[n - 1] for n in dict.fromkeys(nums)]
 
-    cfg = dict(professions=ask("Numbers of your professions (e.g. 8 10): ", pick),
+    cfg = dict(professions=ask("Numbers of your professions, or 0 to only buy and resell: ", pick),
                gold=ask("How much gold can you trade with? (e.g. 500 or 7g99s) ", parse_gold), skip=[])
     save_settings(cfg)
     return cfg
@@ -579,19 +783,19 @@ def menu():
     print("WoW auction trade finder. It suggests trades; you place them in the game.")
     cfg = json.loads(SETTINGS.read_text(encoding="utf-8")) if SETTINGS.exists() else choose_settings()
     while True:
-        print(f"\n--- {', '.join(cfg['professions'])} | {money(cfg['gold'])} ---\n"
-              "1. Find a trade and buy (guided)\n2. Check every hour\n3. List something for sale (guided)\n"
-              "4. Something sold\n5. My trades and profit\n6. Change professions or gold\n7. Quit")
-        choice = input("Choose 1-7: ").strip()
+        print(f"\n--- {money(cfg['gold'])} | {', '.join(cfg['professions']) or 'no crafting'} ---\n"
+              "1. Buy and resell (guided)\n2. Craft and sell (guided)\n3. List something for sale (guided)\n"
+              "4. Something sold\n5. My trades and profit\n6. Change professions or gold\n"
+              "7. Check for buy-and-resell trades every hour\n8. Quit")
+        choice = input("Choose 1-8: ").strip()
         try:
-            if choice == "1":
-                picks = scan(cfg["gold"], cfg["professions"], 5, skip=cfg["skip"])
-                if picks:
-                    n = ask("Number of the trade to do [Enter = none]: ", whole, 0)
-                    if 1 <= n <= len(picks):
-                        buy_guide(picks[n - 1], cfg)
-            elif choice == "2":
-                watch(cfg["gold"], cfg["professions"], 5, cfg["skip"])
+            if choice == "2" and not cfg["professions"]:
+                print("Crafting needs a profession. Choose 6 to add one.")
+            elif choice in ("1", "2"):
+                picks = scan(cfg["gold"], cfg["professions"] if choice == "2" else [], 5, skip=cfg["skip"])
+                n = ask("Number of the trade to do [Enter = none]: ", whole, 0) if picks else 0
+                if 1 <= n <= len(picks):
+                    buy_guide(picks[n - 1], cfg) if choice == "2" else flip_guide(picks[n - 1])
             elif choice == "3":
                 sell_guide()
             elif choice == "4":
@@ -603,6 +807,8 @@ def menu():
             elif choice == "6":
                 cfg = choose_settings()
             elif choice == "7":
+                watch(cfg["gold"], [], 5)
+            elif choice == "8":
                 return
         except SystemExit as e:
             print(e)
@@ -635,9 +841,10 @@ def main():
     for name, text in (("scan", "find trades now"), ("watch", "scan every hour"), ("backtest", "test on past prices")):
         s = sub.add_parser(name, help=text)
         s.add_argument("--gold", type=parse_gold, default=500 * 10000, help="your budget, e.g. 500 or 7g99s")
-        s.add_argument("--professions", nargs="+", default=[], help="e.g. Leatherworking Mining")
+        s.add_argument("--professions", nargs="+", default=[], help="craft and sell with these, e.g. Leatherworking Mining; leave out to buy and resell")
         if name == "backtest":
             s.add_argument("--recipes", type=qty, default=90)
+            s.add_argument("--items", type=qty, default=170)
         else:
             s.add_argument("--limit", type=qty, default=5, help="most trades to show")
     s = sub.add_parser("bought", help="save what you spent on a trade")
@@ -653,19 +860,19 @@ def main():
 
     if not a.cmd:
         return menu()
-    if a.cmd in ("scan", "watch") and not a.professions:
-        raise SystemExit("Add your professions, e.g. --professions Leatherworking Mining\n"
-                         "Plain buy-low, sell-high lost gold in testing, so only crafting trades are suggested.")
     if a.cmd == "scan":
         scan(a.gold, a.professions, a.limit)
     elif a.cmd == "watch":
         watch(a.gold, a.professions, a.limit)
     elif a.cmd == "backtest":
-        data = backtest_data(a.recipes)
+        data = backtest_data(a.recipes) if a.professions else flip_data(a.items)
         for label, slip, share, delay in (("Normal assumptions", 0.01, 0.10, 1),
-                                          ("Harsh: pay 5% more, half the sales, 3h late", 0.05, 0.05, 3)):
+                                          ("Harsh: pay 5% more, half the sales, 2-3h late", 0.05, 0.05, 3)):
             print(f"\n{label}, starting with {money(a.gold)} each period:")
-            backtest(a.gold, a.professions, a.recipes, slip, share, delay, data=data)
+            if a.professions:
+                backtest(a.gold, a.professions, a.recipes, slip, share, delay, data=data)
+            else:
+                flip_backtest(a.gold, slip, share / 2, min(delay, 2), data)
         print("\nPast results are estimates from hourly snapshots and do not promise future profit.")
     elif a.cmd == "bought":
         bought(a.item, a.qty, a.total)
