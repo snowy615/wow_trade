@@ -150,6 +150,9 @@ def _letters(t):
 def name_score(read, wanted):
     """0..1 similarity of OCR text to an item name. Numbers such as stack size '(5)' must match exactly."""
     import difflib
+    if not re.search(r"\d", wanted):
+        # the game shows a pack size such as 'Heavy Shot (10)'; price data names it 'Heavy Shot'
+        read = re.sub(r"\(\s*\d+\s*\)", "", read)
     if re.findall(r"\d+", read) != re.findall(r"\d+", wanted):
         return 0.0
     a, b = _letters(read), _letters(wanted)
