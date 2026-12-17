@@ -165,6 +165,21 @@ class AHWindow:
         return out
 
     # ------------------------------------------------------------ Sell tab
+    def sell_slot(self):
+        """The item slot on the Sell tab. With no item in it there is no Quantity row, so use the price label."""
+        mid = self.tx - int(330 * self.scale)
+        s = self.scale
+        qty = self.find(r"^Quantity", left_of=mid)
+        if qty:
+            return qty.x1 + int(1 * s), qty.cy - int(75 * s)
+        label = self.find(r"^(Buyout|Unit) Price", left_of=mid)
+        if label:
+            return label.cx - int(17 * s), label.cy - int(83 * s)
+        tab = self.find(r"^Create Auction", left_of=mid)       # the small tab above the slot
+        if tab:
+            return tab.cx - int(55 * s), tab.cy + int(48 * s)
+        return None
+
     def sell_layout(self):
         mid = self.tx - int(330 * self.scale)
         qty = self.find(r"^Quantity", left_of=mid)

@@ -222,22 +222,39 @@ def main():
         act("click Sell tab", (tab.cx, tab.cy) if tab else (win.tx - int(535 * s), win.ty + int(548 * s)))
         time.sleep(1.0)
         win.read()
+        slot = win.sell_slot()
+        if not slot:
+            fail("find the Sell slot", "could not find the item slot on the Sell tab", win)
+        mid = win.tx - int(330 * s)
+
+        def item_in_slot():
+            win.read()
+            hit = [t.text for t in win.texts if t.cx < mid and vis.name_matches(t.text, name)]
+            return hit[0] if hit else None
+
+        print(f"[Sell 1/3] Drag {name} from the bags ({spot}) into the Sell slot ({slot})", flush=True)
+        bot.drag(spot, slot)
+        time.sleep(1.2)
+        shown = item_in_slot()
+        if not shown:
+            print("   the drag did not place it; trying a right-click on the item in the bags", flush=True)
+            bot.click(spot, bot.Button.right)
+            time.sleep(1.2)
+            shown = item_in_slot()
+        if not shown:
+            fail("put item in the Sell slot", f"{name} did not appear in the Sell slot", win, "slot_empty")
         sl = win.sell_layout()
         if not sl:
-            fail("find Sell tab boxes", "Quantity / Unit Price / Create Auction not found", win)
-        print(f"   -> drag the item from {spot} to the Sell slot at {sl['slot']}", flush=True)
-        bot.drag(spot, sl["slot"])
-        time.sleep(1.5)
-        shown = vis.read_name(ah_ui.grab(sct, *sl["name_strip"]))
-        if not vis.name_matches(shown, name):
-            fail("put item in the Sell slot", f"slot shows '{shown}', expected {name}", win)
+            fail("find Sell tab boxes", "Quantity / Unit Price / Create Auction not found after placing the item", win)
         log("put item in the Sell slot", True, shown)
         unit = max(1, paid)
+        print(f"[Sell 2/3] Quantity 1, unit price {ts.money(unit)}", flush=True)
         bot.type_into(sl["qty_box"], 1)
         bot.type_into(sl["gold"], unit // 10000)
         bot.type_into(sl["silver"], unit // 100 % 100)
         bot.type_into(sl["copper"], unit % 100)
         before_list = win.wallet()
+        print("[Sell 3/3] Press Create Auction", flush=True)
         bot.countdown(f"LISTING 1 x {name} at {ts.money(unit)}")
         act("click Create Auction", sl["create"])
         time.sleep(2.0)

@@ -144,8 +144,13 @@ def grab(sct, left, top, width, height):
 
 
 # ---------------------------------------------------------------- input
-def pause(lo=0.15, hi=0.3):
-    time.sleep(random.uniform(lo, hi))
+def _human(mean, sd, lo, hi):
+    return min(hi, max(lo, random.gauss(mean, sd)))
+
+
+def pause(lo=None, hi=None):
+    """Gap between actions: always about the same (~0.4 s) but never exactly equal."""
+    time.sleep(random.uniform(lo, hi) if lo is not None else _human(0.42, 0.07, 0.28, 0.6))
 
 
 def _ease(t):
@@ -198,9 +203,9 @@ def move_to(target, speed=1.0):
 def click(pos, button=Button.left):
     x, y = pos
     move_to((x + random.uniform(-2.5, 2.5), y + random.uniform(-1.5, 1.5)))
-    pause(0.06, 0.16)
+    time.sleep(_human(0.13, 0.03, 0.07, 0.2))      # settle on the button before pressing
     mouse.press(button)
-    time.sleep(random.uniform(0.05, 0.11))         # a real click is held for a moment
+    time.sleep(_human(0.08, 0.015, 0.05, 0.12))    # a real click is held for a moment
     mouse.release(button)
     pause()
 
@@ -216,17 +221,42 @@ def drag(src, dst):
     pause()
 
 
+def _type_key(ch):
+    """One key the way a finger presses it: shift first for capitals, key held for a moment."""
+    if not (ch.isascii() and (ch.isalnum() or ch == " ")):
+        keyboard.write(ch)                        # symbols such as ( : - use the layout's own shift handling
+        return
+    shift = ch.isupper()
+    if shift:
+        keyboard.press("shift")
+        time.sleep(_human(0.05, 0.01, 0.03, 0.08))
+    keyboard.press(ch.lower())
+    time.sleep(_human(0.07, 0.015, 0.04, 0.11))
+    keyboard.release(ch.lower())
+    if shift:
+        time.sleep(_human(0.03, 0.01, 0.01, 0.05))
+        keyboard.release("shift")
+
+
 def type_into(pos, text):
-    """Click an edit box, clear it and type at a human pace. WoW boxes do not all support Ctrl+A, so End + Backspace."""
+    """
+    Click an edit box, clear it and type like a person: about 4-5 keys a second, each key held
+    briefly, small random gaps, a slightly longer gap between words.
+    """
     click(pos)
+    time.sleep(_human(0.25, 0.05, 0.15, 0.4))
     keyboard.press_and_release("end")
-    for _ in range(30):
+    time.sleep(_human(0.12, 0.03, 0.06, 0.2))
+    for _ in range(30):                           # clear what is there (WoW has no reliable select-all)
         keyboard.press_and_release("backspace")
-        time.sleep(random.uniform(0.008, 0.02))
-    pause(0.1, 0.25)
+        time.sleep(_human(0.035, 0.008, 0.02, 0.05))
+    time.sleep(_human(0.3, 0.06, 0.18, 0.45))
     for ch in str(text):
-        keyboard.write(ch)
-        time.sleep(random.uniform(0.05, 0.14) + (random.uniform(0.1, 0.25) if ch == " " and random.random() < 0.3 else 0))
+        _type_key(ch)
+        gap = _human(0.16, 0.04, 0.08, 0.28)
+        if ch == " ":
+            gap += _human(0.12, 0.05, 0.0, 0.3)
+        time.sleep(gap)
     pause()
 
 
