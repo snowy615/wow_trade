@@ -1,7 +1,9 @@
 """
-Sniper: about once a minute, presses Search with an empty box (every item, cheapest first), reads
-the list page by page while scrolling, and buys at once when a row is well under its normal price.
-Otherwise it waits. (--search: the older mode that searches a few items by name.)
+Sniper: clicks Search (every item, cheapest first) and keeps scrolling the list: down in short
+bursts of 1-2 s with 0.5-3 s pauses to read each page. When a row is well under its normal price
+it clicks it, buys 1-3, clicks Back and carries on. At the end of the list (or past 50s) it
+scrolls back up to the top, clicks Search again for fresh prices, and starts down again.
+(--search: the older mode that searches a few items by name, about once a minute.)
 
   .venv\\Scripts\\python.exe snipe_bot.py           practice: everything except the Buy click
   .venv\\Scripts\\python.exe snipe_bot.py --live    really buys
@@ -150,7 +152,7 @@ def buy_row(sct, win, w, read_name, price, centre):
     """Click a deal row in the result list and buy as many as are still a deal. Returns copper spent."""
     s = win.scale
     left = BUDGET - spent()
-    qty = min(w["max_qty"], left // max(1, price))
+    qty = min(random.randint(1, 3), w["max_qty"], left // max(1, price))
     say(f"DEAL {w['name']}: {vis.money_str(price)} vs normal {ts.money(w['fair'])}; budget left {ts.money(left)}")
     if qty < 1:
         say("   budget used up for this price")
@@ -214,90 +216,122 @@ def buy_row(sct, win, w, read_name, price, centre):
 
 
 # ---------------------------------------------------------------- whole-list scan
-SCAN_SECONDS = 40            # reading time per cycle; the rest of the minute is idle
 MAX_PRICE_SEEN = BUDGET      # past this price nothing in the list can be bought
+COOLDOWN = 10 * 60           # do not try the same item again for this long
 
 
-def same_page(a, b):
-    return [(r[1], r[2]) for r in a] == [(r[1], r[2]) for r in b]
+def key(r):
+    return (r[1], r[2])
 
 
-def overlap(prev, cur):
-    seen = {(r[1], r[2]) for r in prev}
-    return sum(1 for r in cur if (r[1], r[2]) in seen)
+def shift(prev, cur, down):
+    """How many rows the list moved between two reads, or None if no row is shared."""
+    p = [key(r) for r in prev]
+    if not cur:
+        return None
+    anchor = key(cur[0]) if down else key(cur[-1])
+    if anchor not in p:
+        return None
+    k = p.index(anchor)
+    return k if down else len(p) - 1 - k
 
 
 class ListScan:
-    """Empty search = every item, cheapest first. Each cycle searches again (fresh prices), jumps back
-    to where the last cycle stopped, and reads page after page until its time is up."""
+    """Click Search once (every item, cheapest first) and keep scrolling: down in short bursts
+    with reading pauses, buying deals on the way; at the end of the list (or past 50s) back up
+    to the top, then Search again for fresh prices and go down again."""
 
     def __init__(self):
-        self.depth = 0            # wheel ticks from the top where the next cycle starts reading
-        self.ticks = 3            # ticks per page, tuned from how much the rows move
+        self.down = True
+        self.rows_per_tick = 3.0          # learned from how far the rows move
+        self.lay = None
+        self.tried = {}                   # item -> time of the last buy attempt
+        self.need_search = True
 
-    def cycle(self, sct, win, idx):
+    def search(self, win):
         lay = hb.to_browse(win)
         if not lay:
-            say("cannot find the search box; skipping this minute")
-            return
+            return None
+        s = win.scale
+        typed = [t for t in win.texts if abs(t.cy - lay["search_box"][1]) < 10 * s
+                 and win.tx - 470 * s < t.cx < win.tx - 200 * s and not re.fullmatch(r"(?i)search", t.text)]
+        if typed:                                          # something is in the box: clear it first
+            human.type_into(lay["search_box"], "", clear=40)
         old = win.results(lay)
-        human.type_into(lay["search_box"], "", clear=40)        # empty box: list everything
         human.click(lay["search_button"])
-        rows = self.wait_list(win, lay, old)
+        rows = ListScan.wait_list(win, lay, old)
+        self.lay, self.down, self.need_search = lay, True, False
+        say(f"Search: list loaded ({len(rows)} rows visible), scrolling down")
+        return rows
+
+    def burst(self, pos):
+        """Scroll for about 1-2 s with uneven ticks, but never further than about one page."""
+        n_rows = self.lay["rows"]
+        cap = max(1, int((n_rows - 3) / self.rows_per_tick))
+        dur = random.uniform(1.0, 2.0)
+        human.move_to((pos[0] + random.randint(-15, 15), pos[1] + random.randint(-10, 10)), speed=1.5)
+        ticks, end = 0, time.time() + dur
+        while ticks < cap and time.time() < end:
+            human.mouse.scroll(0, -1 if self.down else 1)
+            ticks += 1
+            time.sleep(random.uniform(0.06, 0.3))
+        return ticks
+
+    def run(self, sct, win, idx, seconds):
+        """Scan for `seconds`, then return (the caller refreshes data / checks the budget)."""
+        stop = time.time() + seconds
+        rows = self.search(win) if self.need_search or not self.lay else win.results(self.lay)
         if not rows:
-            say("the list did not load")
+            self.need_search = True
+            wait(5)
             return
-        list_pos = (lay["name_x"][0] + random.randint(60, 260), lay["row1_y"] + random.randint(80, 240))
-        if self.depth:
-            human.move_to(list_pos)
-            done = 0
-            while done < self.depth:                     # flick the wheel in bursts, like a person
-                burst = min(self.depth - done, random.randint(4, 9))
-                for _ in range(burst):
-                    human.mouse.scroll(0, -1)
-                    time.sleep(random.uniform(0.02, 0.06))
-                done += burst
-                time.sleep(human.lognormal(0.15, 0.4, 0.05, 0.4))
-            time.sleep(0.4)
-            rows = win.results(lay)
-        end = time.time() + SCAN_SECONDS
-        pages = checked = 0
-        lo = hi = None
-        while time.time() < end:
-            pages += 1
+        lay = self.lay
+        pos = (lay["name_x"][0] + random.randint(60, 260), lay["row1_y"] + random.randint(80, 240))
+        while time.time() < stop and spent() < BUDGET:
+            # look at this page
             for _, name, price, centre, _ in rows:
                 if price is None:
                     continue
-                lo = price if lo is None else lo
-                hi = price
                 w = lookup(idx, name)
-                if not w:
+                if not w or price > w["limit"] or time.time() - self.tried.get(w["name"], 0) < COOLDOWN:
                     continue
-                checked += 1
-                if price <= w["limit"] and spent() < BUDGET:
-                    say(f"DEAL {w['name']} at {vis.money_str(price)} (normal {ts.money(w['fair'])})")
-                    buy_row(sct, win, w, name, price, centre)
-                    return                                # the screen changed: start fresh next minute
-            if hi is not None and hi > MAX_PRICE_SEEN:
-                say(f"reached items over {ts.money(MAX_PRICE_SEEN)}: back to the top next time")
-                self.depth = 0
+                self.tried[w["name"]] = time.time()
+                say(f"DEAL {w['name']} at {vis.money_str(price)} (normal {ts.money(w['fair'])})")
+                buy_row(sct, win, w, name, price, centre)
+                if not hb.to_browse(win):                    # Back to the list and carry on
+                    self.need_search = True
+                    return
+                rows = win.results(lay)
                 break
+            if self.down and any(r[2] and r[2] > MAX_PRICE_SEEN for r in rows):
+                say(f"past {ts.money(MAX_PRICE_SEEN)}: scrolling back up")
+                self.down = False
+            # scroll a burst, then pause (reading happens in the pause)
             prev = rows
-            hb.scroll(list_pos, self.ticks)
-            time.sleep(human.lognormal(0.35, 0.3, 0.2, 0.8))
+            ticks = self.burst(pos)
+            pause_end = time.time() + random.uniform(0.5, 3.0)
+            time.sleep(0.25)
             rows = win.results(lay)
-            if same_page(prev, rows):
-                say("end of the list: back to the top next time")
-                self.depth = 0
-                break
-            self.depth += self.ticks
-            ov = overlap(prev, rows)
-            if ov == 0 and self.ticks > 1:
-                self.ticks -= 1                           # may have skipped rows: smaller steps
-            elif ov > len(rows) // 3:
-                self.ticks += 1
-        say(f"read {pages} pages, prices {vis.money_str(lo)} to {vis.money_str(hi)}, "
-            f"{checked} rows with a known normal price, no deal")
+            moved = shift(prev, rows, self.down)
+            if moved == 0 or [key(r) for r in rows] == [key(r) for r in prev]:
+                if self.down:
+                    say("end of the list: scrolling back up")
+                    self.down = False
+                else:
+                    say("back at the top: Search again for fresh prices")
+                    wait(human.lognormal(1.5, 0.4, 0.5, 4))
+                    rows = self.search(win)
+                    if not rows:
+                        self.need_search = True
+                        return
+                continue
+            if moved is None:
+                self.rows_per_tick *= 1.4                    # rows were skipped: smaller bursts
+            elif ticks:
+                self.rows_per_tick = 0.6 * self.rows_per_tick + 0.4 * (moved / ticks)
+            wait(max(0, pause_end - time.time()))
+            if random.random() < 0.03:
+                wait(random.uniform(5, 20))                  # looks away for a moment
 
     @staticmethod
     def wait_list(win, lay, old, timeout=15):
@@ -309,8 +343,8 @@ class ListScan:
             names = [r[1] for r in rows]
             if any("search" in n.lower() for n in names):
                 continue
-            fresh = not same_page(rows, old) or time.time() > end - timeout + 3
-            if rows and fresh and last is not None and same_page(rows, last):
+            fresh = [key(r) for r in rows] != [key(r) for r in old] or time.time() > end - timeout + 3
+            if rows and fresh and last is not None and [key(r) for r in rows] == [key(r) for r in last]:
                 return rows
             last = rows
         return win.results(lay)
@@ -343,23 +377,25 @@ def main():
                 watch, t = watch_list()
                 idx = build_index(watch)
                 say(f"new price data: watching {len(watch)} items")
-            start = time.time()
             if not win.locate():
                 say("auction house window not on screen; waiting")
                 while not win.locate():
                     wait(5)
+                scan.need_search = True
             if not args.search:
-                scan.cycle(sct, win, idx)
-            for _ in range(0 if not args.search else CHECKS_PER_MINUTE):
+                scan.run(sct, win, idx, 120)
+                if random.random() < 0.05:
+                    brk = random.uniform(60, 180)
+                    say(f"short break ({brk:.0f}s)")
+                    wait(brk)
+                continue
+            start = time.time()
+            for _ in range(CHECKS_PER_MINUTE):
                 w = pick(watch, recent)
                 recent = (recent + [w["name"]])[-15:]
                 check(sct, win, w)
                 wait(human.lognormal(2.5, 0.4, 1.0, 6.0))
-            gap = human.lognormal(60, 0.15, 42, 85) - (time.time() - start)
-            if random.random() < 0.04:
-                gap += random.uniform(90, 240)          # now and then a longer pause
-            wait(max(5, gap))
-
+            wait(max(5, human.lognormal(60, 0.15, 42, 85) - (time.time() - start)))
 
 if __name__ == "__main__":
     main()
