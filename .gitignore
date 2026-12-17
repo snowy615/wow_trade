@@ -6,3 +6,5 @@ settings.json
 ah_layout.json
 ah_anchor.png
 icons/
+debug/
+test_once_result.json

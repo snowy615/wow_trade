@@ -43,7 +43,7 @@ ANCHOR = HERE / "ah_anchor.png"
 ICONS = HERE / "icons"
 
 HOTKEY = "f6"                 # press once to start, again to stop (not bound in WoW by default)
-COUNTDOWN = 10                # seconds of warning before every Buy and Create Auction click
+COUNTDOWN = 5                 # seconds of warning before every Buy and Create Auction click
 SCAN_EVERY = 60 * 60          # new price data appears hourly
 IDLE_SLEEP = 30               # seconds between rounds
 RELIST_AFTER = 8 * 3600       # an 8 Hours listing comes back unsold after this
@@ -384,9 +384,9 @@ def wait_for_start(what="start"):
     _started.wait()
 
 
-def countdown(action, seconds=COUNTDOWN):
+def countdown(action, seconds=None):
     """Say what is about to happen and wait, so there is time to stop it with the hotkey."""
-    for left in range(seconds, 0, -1):
+    for left in range(seconds or COUNTDOWN, 0, -1):
         print(f"\r   {action} in {left:>2}s ... ({HOTKEY.upper()} stops)   ", end="", flush=True)
         time.sleep(1)
     print(f"\r   {action} now.                                   ")
