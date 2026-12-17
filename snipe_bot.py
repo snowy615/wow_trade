@@ -1,36 +1,31 @@
 """
 Sniper: clicks Search (every item, cheapest first) and keeps scrolling the list: down in short
-bursts of 1-2 s with 0.5-3 s pauses to read each page. When a row is well under its normal price
-it clicks it, buys 1-3, clicks Back and carries on. At the end of the list (or past 50s) it
-scrolls back up to the top, clicks Search again for fresh prices, and starts down again.
-(--search: the older mode that searches a few items by name, about once a minute.)
+bursts of 1-2 s with 0.5-3 s pauses to read each page; at the end of the list (or past 50s) back
+up to the top, then Search again for fresh prices. Buys two kinds of deal on the way:
+
+  VENDOR  listed below what a vendor pays for it: buy every unit below the vendor price
+          (within the budget) and sell them to any vendor. No fees, no risk.
+  FLIP    listed well below what it really sells for (valuation.py: real sale prices over the
+          last 48 h, trend, supply, competition, sell-through). Needs at least 5c AND 20% profit
+          per unit after the 5% cut and deposits, and 10c per purchase.
+
+How much: the buy screen's order book (price and quantity per row) is read, and only the units
+priced within the limit are bought. Flips: also at most 2% of what the item sells in a day.
+The Total on the buy screen must match what the order book says before Buy is clicked.
 
   .venv\\Scripts\\python.exe snipe_bot.py           practice: everything except the Buy click
   .venv\\Scripts\\python.exe snipe_bot.py --live    really buys
 
 Open the auction house (Buy tab), click into the game, press F6. F6 again stops at once.
-
-Rules
-  - BUDGET: 50 silver in total across all runs (spent so far is kept in snipes.json; delete
-    that file to start a new budget). Nothing is bought that would go over it.
-  - A deal: the live cheapest price is at most DEAL_SHARE (70%) of the item's normal price
-    (median of the cheapest price in each of the last 24 hours) AND reselling just under normal
-    would still profit after the 5% cut and a deposit.
-  - Quantity: no more than 5% of what the item sells in a day, and the average price on the
-    buy screen must still be a deal (it halves the quantity until it is).
-  - Watch list: busy items (300+ sold a day, sold in 18+ of the last 24 hours) up to 50s,
-    favouring ones that were underpriced often in the last 24 hours and copper-priced ones.
-    Rebuilt whenever the hourly price data updates.
-Purchases go to your mailbox; each one is logged in snipes.json with its resell price.
+BUDGET: 50 silver in total across all runs (snipes.json keeps what was spent; delete it to reset).
+Purchases go to your mailbox; each is logged in snipes.json with why it was bought.
 """
 
 import argparse
 import difflib
-import re
 import json
-import math
 import random
-import statistics
+import re
 import time
 
 import mss
@@ -41,16 +36,17 @@ import ah_vision as vis
 import hold_bot as hb
 import human
 import trade_script as ts
-from hold_bot import say, wait, reading_pause
+import valuation as V
+from hold_bot import say, wait
 
 BUDGET = 50 * 100            # copper, total
-DEAL_SHARE = 0.70            # buy when live price <= 70% of normal
-MIN_EDGE = 0.15              # resale profit must be at least 15% of what we pay
-CHECKS_PER_MINUTE = 2
+MAX_SPEND = hb.MAX_SPEND     # hard rule: 50s per purchase
+FLIP_DAY_SHARE = 0.02        # flips: at most 2% of a day's sales
+PRESCREEN = 0.80             # only look closer at rows at most 80% of the 24h average sale price
 LOG = bot.HERE / "snipes.json"
 
 live = False
-IDX = {}                     # name index, set in main
+IDX = {}                     # name key -> market row (None if two items share the name)
 
 
 # ---------------------------------------------------------------- budget / log
@@ -68,50 +64,25 @@ def record(entry):
     LOG.write_text(json.dumps(log, indent=2), encoding="utf-8")
 
 
-# ---------------------------------------------------------------- watch list
-def watch_list():
-    items, t = ts.load_market()
-    out = []
-    for i in items.values():
-        a = [x for x in i["asks24"] if x]
-        sold = sum(v or 0 for v in i["sold24"])
-        if i["gear"] or not i["ask"] or len(a) < 20 or sold < 300 or sum(1 for v in i["sold24"] if v) < 18:
-            continue
-        fair = statistics.median(a)
-        if not 4 <= fair <= BUDGET:
-            continue
-        limit = fair * DEAL_SHARE
-        resale = fair * 0.99 * (1 - ts.AH_CUT) - 0.15 * i["vendor"]
-        if resale - limit < max(1, MIN_EDGE * limit):
-            continue
-        dips = sum(1 for x in a if x <= limit)
-        weight = (1 + dips) * (2.0 if fair < 100 else 1.0) * math.log10(sold)
-        out.append(dict(name=i["name"], fair=fair, limit=int(limit), resale=int(resale),
-                        max_qty=max(1, int(sold * 0.05)), vendor=i["vendor"], weight=weight))
-    return out, t
-
-
+# ---------------------------------------------------------------- names
 def name_key(name):
     name = re.sub(r"\(\s*\d+\s*\)\s*$", "", name)          # pack size shown in the list, e.g. 'Heavy Shot (10)'
     return vis._letters(name) + "".join(re.findall(r"\d+", name))
 
 
-def build_index(watch):
-    """Normal-price info by name key; names shared by two different items are dropped (ambiguous).
-    Every item name in the market is indexed too (as None), so an OCR'd name is matched against ALL
-    items, not only watched ones: 'Raw Rainbow Fin Albacore' must not pass for 'Rainbow Fin Albacore'."""
+def build_index():
+    """Every market item by name key, so an OCR'd name is matched against ALL items
+    ('Raw Rainbow Fin Albacore' must not pass for 'Rainbow Fin Albacore')."""
+    items, t = ts.load_market()
     idx, dup = {}, set()
-    items, _ = ts.load_market()
     for i in items.values():
-        idx.setdefault(name_key(i["name"]), None)
-    for w in watch:
-        k = name_key(w["name"])
-        if idx.get(k) is not None:
+        k = name_key(i["name"])
+        if k in idx:
             dup.add(k)
-        idx[k] = w
+        idx[k] = i
     for k in dup:
-        idx.pop(k)
-    return idx
+        idx[k] = None
+    return idx, t
 
 
 def resolve(idx, read):
@@ -130,39 +101,33 @@ def resolve(idx, read):
 
 
 def lookup(idx, read):
-    """The watched item an OCR'd row name stands for (None if unsure or not watched)."""
     k = resolve(idx, read)
-    return idx[k] if k else None
+    return idx.get(k) if k else None
 
 
-def pick(watch, recent):
-    pool = [w for w in watch if w["name"] not in recent]
-    return random.choices(pool, weights=[w["weight"] for w in pool])[0]
+# ---------------------------------------------------------------- deciding
+def judge(item, price):
+    """None, or dict(kind, max_unit, unit_value, why, per_day) for a row at this price."""
+    vendor = item["vendor"] or 0
+    vol = item.get("vol24") or 0
+    avg = (item.get("value24") or 0) / vol if vol else 0
+    flip_maybe = not item["gear"] and vol >= 200 and avg and price <= PRESCREEN * avg
+    if flip_maybe:
+        d = ts.load_history(item["id"], 96, 1.0)            # cached for an hour
+        v = V.value(d["series"], vendor, d.get("book"))
+        if v and price <= v["max_buy"] and v["max_buy"] > vendor:
+            return dict(kind="FLIP", max_unit=v["max_buy"], unit_value=v["value"], why=v["why"],
+                        per_day=v["per_day"], sell=v["sell"])
+    if V.vendor_deal(price, vendor):
+        return dict(kind="VENDOR", max_unit=vendor - V.VENDOR_MIN_UNIT, unit_value=vendor,
+                    why=f"vendor pays {vendor}c", per_day=None, sell=vendor)
+    return None
 
 
-# ---------------------------------------------------------------- one check
-def check(sct, win, w):
-    """Search one item; buy if the live price is a deal. Returns copper spent."""
-    s = win.scale
-    lay = hb.to_browse(win)
-    if not lay:
-        say("   cannot find the search box; skipping")
-        return 0
-    rows = hb.search(win, lay, w["name"])
-    row = bot.best_row(rows, w["name"])
-    if not row:
-        say(f"{w['name']}: not found in the results")
-        return 0
-    _, read_name, price, centre, _ = row
-    if price is None or price > w["limit"]:
-        say(f"{w['name']}: {vis.money_str(price)} (normal {ts.money(w['fair'])}, deal at {ts.money(w['limit'])} or less)")
-        return 0
-    return buy_row(sct, win, w, read_name, price, centre)
-
-
+# ---------------------------------------------------------------- buy screen
 def buy_screen_shows(win, name, idx):
     """True if the item name is on the buy screen. Long names wrap onto two lines, so pairs of
-    lines one above the other are joined too. The name must match exactly as a whole."""
+    lines one above the other are joined too. The name must resolve to exactly this item."""
     qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
     top = [t for t in win.texts if t.cy < (qty.cy if qty else win.bottom_tabs_y)]
     lines = [t.text for t in top]
@@ -174,49 +139,89 @@ def buy_screen_shows(win, name, idx):
     return any(resolve(idx, l) == want for l in lines)
 
 
-def buy_row(sct, win, w, read_name, price, centre):
-    """Click a deal row in the result list and buy as many as are still a deal. Returns copper spent."""
+def read_book(sct, win):
+    """The order book on the right of the buy screen: [(unit_price, units)], cheapest first."""
+    av = win.find(r"Available$", above=win.bottom_tabs_y)
+    if not av:
+        return []
     s = win.scale
-    left = BUDGET - spent()
-    qty = min(random.randint(1, 3), w["max_qty"], left // max(1, price))
-    say(f"DEAL {w['name']}: {vis.money_str(price)} vs normal {ts.money(w['fair'])}; budget left {ts.money(left)}")
-    if qty < 1:
-        say("   budget used up for this price")
+    out = []
+    for k in range(20):
+        y = int(av.cy + 38 * s + k * 19.8 * s)
+        if y > win.bottom_tabs_y - 45 * s:
+            break
+        p = vis.read_money(ah_ui.grab(sct, int(av.x2 - 205 * s), y - int(9 * s), int(70 * s), int(18 * s)))
+        q = re.sub(r"\D", "", str(vis.read_text(ah_ui.grab(sct, int(av.x2 - 90 * s), y - int(9 * s), int(95 * s), int(18 * s)), 3) or ""))
+        if p is None or not q:
+            break
+        out.append((p, int(q)))
+    return out
+
+
+def plan_qty(book, max_unit, cap_units, cap_copper):
+    """Units to buy (cheapest first, each within max_unit) and what the order book says they cost."""
+    qty = cost = 0
+    for price, units in book:
+        if price > max_unit:
+            break
+        n = min(units, cap_units - qty, (cap_copper - cost) // max(1, price))
+        if n <= 0:
+            break
+        qty, cost = qty + n, cost + n * price
+    return qty, cost
+
+
+def buy_row(sct, win, item, deal, read_name, price, centre):
+    """Click a deal row, size the purchase from the order book, buy. Returns copper spent."""
+    s = win.scale
+    name = item["name"]
+    left = min(BUDGET - spent(), MAX_SPEND)
+    if left < price:
+        say("   budget used up")
         return 0
     human.click(centre)
     time.sleep(human.lognormal(1.0, 0.25, 0.7, 1.8))
     win.read()
-    if not buy_screen_shows(win, w["name"], IDX):
-        say(f"   the buy screen does not show {w['name']}; not buying")
+    if not buy_screen_shows(win, name, IDX):
+        say(f"   the buy screen does not show {name}; not buying")
         win.dump("snipe_wrong_item")
         return 0
+    book = read_book(sct, win)
+    if not book:
+        say("   cannot read the order book; not buying")
+        win.dump("snipe_no_book")
+        return 0
+    cap_units = 10 ** 6 if deal["kind"] == "VENDOR" else max(1, int(deal["per_day"] * FLIP_DAY_SHARE))
+    qty, cost = plan_qty(book, deal["max_unit"], cap_units, left)
+    profit = qty * deal["unit_value"] - cost if deal["kind"] == "FLIP" else qty * (deal["unit_value"]) - cost
+    need = V.MIN_PURCHASE_PROFIT if deal["kind"] == "FLIP" else V.VENDOR_MIN_TOTAL
+    say(f"   order book: {', '.join(f'{u}@{p}c' for p, u in book[:5])}; plan {qty} for {ts.money(cost)}, "
+        f"expected profit {ts.money(profit)}")
+    if qty < 1 or profit < need:
+        say(f"   not enough profit (need {need}c); not buying")
+        return 0
     qbox = win.find(r"^Quantity", above=win.bottom_tabs_y)
-    total = None
-    for _ in range(5):
-        if qbox:
-            human.type_into((qbox.x2 + int(84 * s), qbox.cy), qty, clear=6)
-            time.sleep(human.lognormal(0.8, 0.3, 0.5, 1.5))
-            win.read()
-        else:
-            qty = 1
-        lbl = win.find(r"^Total", above=win.bottom_tabs_y)
-        total = vis.read_money(ah_ui.grab(sct, lbl.x2 + 4, lbl.cy - int(10 * s), int(220 * s), int(20 * s))) if lbl else None
-        if total is None:
-            break
-        if total <= qty * w["limit"] and total <= BUDGET - spent() and total <= hb.MAX_SPEND:
-            break
-        if qty == 1 or not qbox:
-            total = None
-            break
-        qty = max(1, qty // 2)          # the cheap listings ran out: buy fewer
+    if not qbox:
+        say("   no Quantity box; not buying")
+        return 0
+    human.type_into((qbox.x2 + int(84 * s), qbox.cy), qty, clear=8)
+    time.sleep(human.lognormal(0.8, 0.3, 0.5, 1.5))
+    win.read()
+    lbl = win.find(r"^Total", above=win.bottom_tabs_y)
+    total = vis.read_money(ah_ui.grab(sct, lbl.x2 + 4, lbl.cy - int(10 * s), int(220 * s), int(20 * s))) if lbl else None
     btn = win.find(r"^(Buy( ?Now| ?out| ?It)?|Purchase)$", above=win.bottom_tabs_y - int(10 * s), pick="last")
     if total is None or not btn:
-        say("   no affordable deal on the buy screen (or Total / Buy button not readable); not buying")
+        say("   cannot read the Total or find Buy; not buying")
         return 0
-    entry = dict(t=time.time(), item=w["name"], qty=qty, paid=total, unit=round(total / qty, 1),
-                 normal=round(w["fair"]), resell_at=w["resale"], live=live)
+    if abs(total - cost) > max(2, cost * 0.02) or total > left:
+        say(f"   Total {vis.money_str(total)} does not match the order book ({ts.money(cost)} for {qty}); not buying")
+        win.dump("snipe_total_mismatch")
+        return 0
+    entry = dict(t=time.time(), kind=deal["kind"], item=name, qty=qty, paid=total, unit=round(total / qty, 1),
+                 expected_unit_value=round(deal["unit_value"], 1), sell_at=deal["sell"],
+                 expected_profit=round(qty * deal["unit_value"] - total), why=deal["why"], live=live)
     if not live:
-        say(f"   PRACTICE: would buy {qty} x {read_name} for {vis.money_str(total)}")
+        say(f"   PRACTICE: would buy {qty} x {name} for {vis.money_str(total)}")
         record(entry)
         return 0
     before = win.wallet()
@@ -237,7 +242,8 @@ def buy_row(sct, win, w, read_name, price, centre):
             return 0
         entry["paid"] = before - after
     record(entry)
-    say(f"   BOUGHT {qty} x {w['name']} for {ts.money(entry['paid'])}; resell near {ts.money(w['resale'])} each")
+    say(f"   BOUGHT {qty} x {name} for {ts.money(entry['paid'])} ({deal['kind']}: "
+        f"{'sell to a vendor' if deal['kind'] == 'VENDOR' else 'list at ' + ts.money(deal['sell'])})")
     return entry["paid"]
 
 
@@ -318,12 +324,16 @@ class ListScan:
             for _, name, price, centre, _ in rows:
                 if price is None:
                     continue
-                w = lookup(idx, name)
-                if not w or price > w["limit"] or time.time() - self.tried.get(w["name"], 0) < COOLDOWN:
+                item = lookup(idx, name)
+                if not item or price > MAX_SPEND or time.time() - self.tried.get(item["name"], 0) < COOLDOWN:
                     continue
-                self.tried[w["name"]] = time.time()
-                say(f"DEAL {w['name']} at {vis.money_str(price)} (normal {ts.money(w['fair'])})")
-                buy_row(sct, win, w, name, price, centre)
+                deal = judge(item, price)
+                if not deal:
+                    continue
+                self.tried[item["name"]] = time.time()
+                say(f"{deal['kind']} DEAL {item['name']} at {vis.money_str(price)}: pay up to {deal['max_unit']}c "
+                    f"({deal['why']})")
+                buy_row(sct, win, item, deal, name, price, centre)
                 if not hb.to_browse(win):                    # Back to the list and carry on
                     self.need_search = True
                     return
@@ -381,19 +391,15 @@ def main():
     global live
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true")
-    ap.add_argument("--search", action="store_true", help="old mode: search a few watched items by name")
-    args = ap.parse_args()
-    live = args.live
+    live = ap.parse_args().live
     say(f"Sniper, {'LIVE' if live else 'PRACTICE (no Buy click)'}; budget {ts.money(BUDGET)}, "
         f"already spent {ts.money(spent())}")
-    watch, t = watch_list()
-    idx = build_index(watch)
+    idx, t = build_index()
     IDX.update(idx)
+    say(f"{len(idx)} item names indexed (prices {(time.time() - t) / 60:.0f} min old)")
     scan = ListScan()
-    say(f"watching {len(watch)} items (prices {(time.time() - t) / 60:.0f} min old)")
     bot.arm_hotkey()
     bot.wait_for_start("start")
-    recent = []
     with mss.mss() as sct:
         win = ah_ui.AHWindow(sct)
         while True:
@@ -401,29 +407,21 @@ def main():
                 say("budget of 50s is used up; stopping")
                 break
             if time.time() - t > 70 * 60:
-                watch, t = watch_list()
-                idx = build_index(watch)
-                IDX.clear(); IDX.update(idx)
-                say(f"new price data: watching {len(watch)} items")
+                idx, t = build_index()
+                IDX.clear()
+                IDX.update(idx)
+                say("new price data loaded")
             if not win.locate():
                 say("auction house window not on screen; waiting")
                 while not win.locate():
                     wait(5)
                 scan.need_search = True
-            if not args.search:
-                scan.run(sct, win, idx, 120)
-                if random.random() < 0.05:
-                    brk = random.uniform(60, 180)
-                    say(f"short break ({brk:.0f}s)")
-                    wait(brk)
-                continue
-            start = time.time()
-            for _ in range(CHECKS_PER_MINUTE):
-                w = pick(watch, recent)
-                recent = (recent + [w["name"]])[-15:]
-                check(sct, win, w)
-                wait(human.lognormal(2.5, 0.4, 1.0, 6.0))
-            wait(max(5, human.lognormal(60, 0.15, 42, 85) - (time.time() - start)))
+            scan.run(sct, win, idx, 120)
+            if random.random() < 0.05:
+                brk = random.uniform(60, 180)
+                say(f"short break ({brk:.0f}s)")
+                wait(brk)
+
 
 if __name__ == "__main__":
     main()
