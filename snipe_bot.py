@@ -50,6 +50,7 @@ CHECKS_PER_MINUTE = 2
 LOG = bot.HERE / "snipes.json"
 
 live = False
+IDX = {}                     # name index, set in main
 
 
 # ---------------------------------------------------------------- budget / log
@@ -96,11 +97,16 @@ def name_key(name):
 
 
 def build_index(watch):
-    """Normal-price info by name key; names shared by two different items are dropped (ambiguous)."""
+    """Normal-price info by name key; names shared by two different items are dropped (ambiguous).
+    Every item name in the market is indexed too (as None), so an OCR'd name is matched against ALL
+    items, not only watched ones: 'Raw Rainbow Fin Albacore' must not pass for 'Rainbow Fin Albacore'."""
     idx, dup = {}, set()
+    items, _ = ts.load_market()
+    for i in items.values():
+        idx.setdefault(name_key(i["name"]), None)
     for w in watch:
         k = name_key(w["name"])
-        if k in idx:
+        if idx.get(k) is not None:
             dup.add(k)
         idx[k] = w
     for k in dup:
@@ -108,19 +114,25 @@ def build_index(watch):
     return idx
 
 
-def lookup(idx, read):
-    """The watched item an OCR'd row name stands for, or None if unsure."""
+def resolve(idx, read):
+    """The market name key an OCR'd name stands for, or None if unsure."""
     k = name_key(read)
     if not k:
         return None
     if k in idx:
-        return idx[k]
+        return k
     digits = "".join(re.findall(r"\d+", k))
     scored = sorted(((difflib.SequenceMatcher(None, k, c).ratio(), c) for c in idx
                      if "".join(re.findall(r"\d+", c)) == digits and abs(len(c) - len(k)) <= 4), reverse=True)
     if scored and scored[0][0] >= 0.9 and (len(scored) == 1 or scored[1][0] < scored[0][0] - 0.05):
-        return idx[scored[0][1]]
+        return scored[0][1]
     return None
+
+
+def lookup(idx, read):
+    """The watched item an OCR'd row name stands for (None if unsure or not watched)."""
+    k = resolve(idx, read)
+    return idx[k] if k else None
 
 
 def pick(watch, recent):
@@ -148,6 +160,20 @@ def check(sct, win, w):
     return buy_row(sct, win, w, read_name, price, centre)
 
 
+def buy_screen_shows(win, name, idx):
+    """True if the item name is on the buy screen. Long names wrap onto two lines, so pairs of
+    lines one above the other are joined too. The name must match exactly as a whole."""
+    qty = win.find(r"^Quantity", above=win.bottom_tabs_y)
+    top = [t for t in win.texts if t.cy < (qty.cy if qty else win.bottom_tabs_y)]
+    lines = [t.text for t in top]
+    for a in top:
+        for b in top:
+            if 0 < b.cy - a.cy < 30 * win.scale and abs(b.x1 - a.x1) < 15 * win.scale:
+                lines.append(a.text + " " + b.text)
+    want = name_key(name)
+    return any(resolve(idx, l) == want for l in lines)
+
+
 def buy_row(sct, win, w, read_name, price, centre):
     """Click a deal row in the result list and buy as many as are still a deal. Returns copper spent."""
     s = win.scale
@@ -160,7 +186,7 @@ def buy_row(sct, win, w, read_name, price, centre):
     human.click(centre)
     time.sleep(human.lognormal(1.0, 0.25, 0.7, 1.8))
     win.read()
-    if not any(vis.name_score(t.text, w["name"]) >= 0.85 for t in win.texts if t.cy < win.bottom_tabs_y):
+    if not buy_screen_shows(win, w["name"], IDX):
         say(f"   the buy screen does not show {w['name']}; not buying")
         win.dump("snipe_wrong_item")
         return 0
@@ -362,6 +388,7 @@ def main():
         f"already spent {ts.money(spent())}")
     watch, t = watch_list()
     idx = build_index(watch)
+    IDX.update(idx)
     scan = ListScan()
     say(f"watching {len(watch)} items (prices {(time.time() - t) / 60:.0f} min old)")
     bot.arm_hotkey()
@@ -376,6 +403,7 @@ def main():
             if time.time() - t > 70 * 60:
                 watch, t = watch_list()
                 idx = build_index(watch)
+                IDX.clear(); IDX.update(idx)
                 say(f"new price data: watching {len(watch)} items")
             if not win.locate():
                 say("auction house window not on screen; waiting")
