@@ -1,0 +1,4 @@
+__pycache__/
+.ah_cache/
+trades.json
+settings.json
