@@ -6,7 +6,7 @@ its money rules and its trades.json record). This file does the clicking, typing
 
   python ah_bot.py calibrate     once: show the bot where each button is (hover + F8)
   python ah_bot.py check         read the open AH window and print what it sees (no clicks)
-  python ah_bot.py run           loop: F10 start/pause, F12 quit. Practice mode: does everything
+  python ah_bot.py run           loop: F6 starts, F6 again stops. Practice mode: does everything
                                  except the final Buy / Create Auction clicks
   python ah_bot.py run --live    the same, but really buys and lists
 
@@ -17,7 +17,9 @@ import argparse
 import ctypes
 import json
 import random
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -40,8 +42,8 @@ LAYOUT = HERE / "ah_layout.json"
 ANCHOR = HERE / "ah_anchor.png"
 ICONS = HERE / "icons"
 
-TOGGLE_KEY = "f10"
-QUIT_KEY = "f12"
+HOTKEY = "f6"                 # press once to start, again to stop (not bound in WoW by default)
+COUNTDOWN = 10                # seconds of warning before every Buy and Create Auction click
 SCAN_EVERY = 60 * 60          # new price data appears hourly
 IDLE_SLEEP = 30               # seconds between rounds
 RELIST_AFTER = 8 * 3600       # an 8 Hours listing comes back unsold after this
@@ -179,7 +181,7 @@ def type_into(pos, text):
 
 
 def stopped():
-    return quitting or not running
+    return quitting
 
 
 # ---------------------------------------------------------------- reading
@@ -269,6 +271,7 @@ def buy(sct, lay, pick, live):
     if not live:
         print(f"   PRACTICE: would buy {qty} for {ts.money(total)} ({ts.money(total / qty)} each). Run with --live to buy.")
         return False
+    countdown(f"BUYING {qty} x {name} for {ts.money(total)}")
     click(lay.pt("buy_button"))
     time.sleep(1.0)
     if lay.has("buy_confirm"):
@@ -328,6 +331,7 @@ def sell(sct, lay, trade, live):
     if not live:
         print("   PRACTICE: would press Create Auction. Run with --live to list.")
         return False
+    countdown(f"LISTING {left} x {name} at {ts.money(price)} each")
     click(lay.pt("sell_create"))
     time.sleep(1.2)
     led = ts.read_ledger()
@@ -340,32 +344,64 @@ def sell(sct, lay, trade, live):
     return True
 
 
-# ---------------------------------------------------------------- loop
-def toggle():
-    global running
-    running = not running
-    print(f"\n[{'START' if running else 'PAUSE'}] ({TOGGLE_KEY.upper()} to {'pause' if running else 'start'})")
+# ---------------------------------------------------------------- start / stop with one key
+_started = threading.Event()
+_on_stop = []
 
 
-def quit_bot():
-    global quitting, running
+def _hotkey():
+    """First press starts; any later press stops the program at once."""
+    global running, quitting
+    if not _started.is_set():
+        running = True
+        _started.set()
+        print(f"\n[START] Working. Press {HOTKEY.upper()} again at any time to stop.")
+        return
     quitting, running = True, False
-    print("\n[QUIT]")
+    try:
+        mouse.release(Button.left)
+    except Exception:
+        pass
+    print(f"\n[STOP] {HOTKEY.upper()} pressed: stopped.")
+    for f in _on_stop:
+        try:
+            f()
+        except Exception:
+            pass
+    sys.stdout.flush()
+    os._exit(0)
 
 
+def arm_hotkey(on_stop=None):
+    if on_stop:
+        _on_stop.append(on_stop)
+    keyboard.add_hotkey(HOTKEY, _hotkey)
+
+
+def wait_for_start(what="start"):
+    print(f"\nOpen the auction house (Buy tab) and your bags, click into the game, then press {HOTKEY.upper()} to {what}.")
+    print(f"Press {HOTKEY.upper()} again at any time to stop.")
+    _started.wait()
+
+
+def countdown(action, seconds=COUNTDOWN):
+    """Say what is about to happen and wait, so there is time to stop it with the hotkey."""
+    for left in range(seconds, 0, -1):
+        print(f"\r   {action} in {left:>2}s ... ({HOTKEY.upper()} stops)   ", end="", flush=True)
+        time.sleep(1)
+    print(f"\r   {action} now.                                   ")
+
+
+# ---------------------------------------------------------------- loop
 def run(live):
     lay = load_layout()
     cfg = json.loads(ts.SETTINGS.read_text(encoding="utf-8")) if ts.SETTINGS.exists() else {"gold": 0}
-    keyboard.add_hotkey(TOGGLE_KEY, toggle)
-    keyboard.add_hotkey(QUIT_KEY, quit_bot)
     print(f"Auction house bot ({'LIVE: really buys and lists' if live else 'PRACTICE: no Buy / Create Auction clicks'})")
-    print(f"Open the auction house and your bags, then press {TOGGLE_KEY.upper()}. {QUIT_KEY.upper()} quits.")
+    arm_hotkey()
+    wait_for_start()
     last_scan = 0.0
     with mss.mss() as sct:
         while not quitting:
-            if not running:
-                time.sleep(0.2)
-                continue
             if not lay.locate(sct):
                 print("[Wait] Auction house window not found. Open it (talk to the auctioneer).")
                 time.sleep(5)
@@ -373,12 +409,10 @@ def run(live):
             gold = wallet(sct, lay) or cfg.get("gold") or 0
             # 1) list what is waiting in the bags
             for t in [p for p in ts.read_ledger() if p["left"]]:
-                if stopped():
-                    break
                 if time.time() - t.get("listed_t", 0) >= RELIST_AFTER:
                     sell(sct, lay, t, live)
             # 2) once an hour, buy new dips
-            if not stopped() and time.time() - last_scan >= SCAN_EVERY:
+            if time.time() - last_scan >= SCAN_EVERY:
                 last_scan = time.time()
                 print(f"\n[Scan] gold {ts.money(gold)}: looking for dips...")
                 try:
@@ -387,42 +421,52 @@ def run(live):
                     print(f"[Scan] {e}")
                     picks = []
                 for p in picks:
-                    if stopped():
-                        break
                     buy(sct, lay, p, live)
-            end = time.time() + IDLE_SLEEP
-            while time.time() < end and not stopped():
-                time.sleep(0.2)
+            time.sleep(IDLE_SLEEP)
 
 
 # ---------------------------------------------------------------- calibrate / check
-def calibrate():
-    print("Calibration. Open the auction house (Buy tab) and your bags.")
-    print("For each step: put the mouse on the spot, press F8. F9 skips an optional step. Esc cancels.\n")
-    points = {}
-    with mss.mss() as sct:
-        for key, text, required in STEPS:
-            print(f"-> {text}" + ("" if required else "  [optional]"))
-            while True:
+def _wait_key(keys):
+    """Wait for one press of any of keys; a held key counts once."""
+    while True:
+        ev = keyboard.read_event(suppress=False)
+        if ev.event_type == "down" and ev.name in keys:
+            name = ev.name
+            while True:                               # wait for the key to come back up
                 ev = keyboard.read_event(suppress=False)
-                if ev.event_type != "down":
-                    continue
-                if ev.name == "esc":
-                    sys.exit("Cancelled. Nothing saved.")
-                if ev.name == "f9" and not required:
+                if ev.event_type == "up" and ev.name == name:
+                    return name
+
+
+def calibrate():
+    print("Calibration: show the bot where each button is.")
+    print("Open the auction house (Buy tab) and your bags in the game.")
+    print("For each step: move the mouse onto that spot in the game, then press F8.")
+    print("F9 skips a step marked optional. To cancel, close this window or press Ctrl+C here.\n")
+    points, anchor_box, last = {}, None, None
+    with mss.mss() as sct:
+        for n, (key, text, required) in enumerate(STEPS, 1):
+            print(f"[{n}/{len(STEPS)}] {text}" + ("" if required else "  [optional: F9 skips]"))
+            while True:
+                k = _wait_key({"f8", "f9"})
+                if k == "f9":
+                    if required:
+                        print("   this one is needed; put the mouse on it and press F8")
+                        continue
                     print("   skipped")
                     break
-                if ev.name == "f8":
-                    x, y = mouse.position
-                    points[key] = [int(x), int(y)]
-                    print(f"   saved ({x}, {y})")
-                    if key == "anchor":
-                        box = [int(x) - 40, int(y) - 11, 80, 22]
-                        cv2.imwrite(str(ANCHOR), grab(sct, *box))
-                        anchor_box = box
-                    break
+                x, y = (int(v) for v in mouse.position)
+                if last and abs(x - last[0]) + abs(y - last[1]) < 4:
+                    print("   that is the same spot as the last step; move the mouse onto this one first")
+                    continue
+                points[key], last = [x, y], (x, y)
+                print(f"   saved ({x}, {y})")
+                if key == "anchor":
+                    anchor_box = [x - 40, y - 11, 80, 22]
+                    cv2.imwrite(str(ANCHOR), grab(sct, *anchor_box))
+                break
     LAYOUT.write_text(json.dumps({"points": points, "anchor_box": anchor_box}, indent=2), encoding="utf-8")
-    print(f"\nSaved to {LAYOUT.name}. Next: python ah_bot.py check")
+    print(f"\nCalibration saved to {LAYOUT.name}.")
 
 
 def check():
@@ -440,7 +484,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("calibrate", help="show the bot where the buttons are")
     sub.add_parser("check", help="read the open AH window, no clicks")
-    r = sub.add_parser("run", help="buy and list in a loop (F10 start/pause, F12 quit)")
+    r = sub.add_parser("run", help="buy and list in a loop (F6 starts, F6 again stops)")
     r.add_argument("--live", action="store_true", help="really press Buy and Create Auction")
     a = ap.parse_args()
     {"calibrate": calibrate, "check": check}.get(a.cmd, lambda: run(a.live))()

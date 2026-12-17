@@ -9,7 +9,8 @@ One-off end-to-end test of the auction house bot, with almost no gold at risk.
 
 Run:  python test_once.py
 First time it runs calibration (hover each button, press F8). Then open the auction house
-and your bags, and press F10 to start. Esc stops at any point.
+and your bags and press F6 to start. Press F6 again at any time to stop.
+There is a 10 second countdown before the Buy click and before the Create Auction click.
 """
 
 import json
@@ -54,16 +55,6 @@ def cheap_items():
     return picks[:CANDIDATES], age, len(items)
 
 
-def wait_for_start():
-    print(f"\nOpen the auction house (Buy tab) and your bags, click into the game, then press F10. Esc quits.")
-    while True:
-        ev = keyboard.read_event()
-        if ev.event_type == "down" and ev.name == "f10":
-            return
-        if ev.event_type == "down" and ev.name == "esc":
-            sys.exit("Stopped before starting. Nothing bought.")
-
-
 def main():
     if not bot.LAYOUT.exists():
         print("No calibration yet, doing it now.")
@@ -82,9 +73,12 @@ def main():
     if not picks:
         finish()
 
-    wait_for_start()
-    keyboard.add_hotkey("esc", bot.quit_bot)
-    bot.running = True
+    def stopped_by_key():
+        log("run", False, "stopped with F6")
+        RESULT.write_text(json.dumps({"passed": False, "time": time.ctime(), "steps": steps}, indent=2),
+                          encoding="utf-8")
+    bot.arm_hotkey(on_stop=stopped_by_key)
+    bot.wait_for_start("start the test")
 
     with mss.mss() as sct:
         if not lay.locate(sct):
@@ -97,8 +91,6 @@ def main():
         # 2. search and buy one
         bought = None
         for p in picks:
-            if bot.stopped():
-                break
             name = p["name"]
             rows = bot.search(sct, lay, name)
             row = bot.best_row(rows, name)
@@ -120,6 +112,7 @@ def main():
                 log("read total before buying", False, f"read {vis.money_str(total)}; not buying")
                 finish()
             log("read total before buying", True, vis.money_str(total))
+            bot.countdown(f"BUYING 1 x {name} for {vis.money_str(total)}")
             bot.click(lay.pt("buy_button"))
             time.sleep(1.0)
             if lay.has("buy_confirm"):
@@ -147,14 +140,12 @@ def main():
         spot = bot.find_in_bags(sct, lay, name)
         if not spot:
             print(f"\n{name} is not in your bags (it may be in the mailbox).")
-            print("Collect it, come back to the auction house with bags open, and press F10 (Esc gives up).")
-            bot.running = False
-            wait_for_start()
-            bot.running = True
-            if not lay.locate(sct):
-                log("list it again", False, "auction house window not found after the mailbox trip")
-                finish()
-            spot = bot.find_in_bags(sct, lay, name)
+            print("Collect it and come back to the auction house with bags open. Checking every 5 s for 10 min (F6 stops).")
+            give_up = time.time() + 600
+            while not spot and time.time() < give_up:
+                time.sleep(5)
+                if lay.locate(sct):
+                    spot = bot.find_in_bags(sct, lay, name)
         if not spot:
             log("find item in bags", False, f"{name} not found in the bag area")
             finish()
@@ -175,6 +166,7 @@ def main():
         bot.type_into(lay.pt("sell_silver"), unit // 100 % 100)
         bot.type_into(lay.pt("sell_copper"), unit % 100)
         before_list = bot.wallet(sct, lay)
+        bot.countdown(f"LISTING 1 x {name} at {ts.money(unit)}")
         bot.click(lay.pt("sell_create"))
         time.sleep(2.0)
         after_list = bot.wallet(sct, lay)
