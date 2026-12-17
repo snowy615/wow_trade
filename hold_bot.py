@@ -37,6 +37,7 @@ import human
 import trade_script as ts
 
 MAX_BUYS_PER_ROUND = 4
+MAX_SPEND = 50 * 100           # HARD RULE: never pay more than 50 silver in one purchase (copper)
 MAX_HOURS = 3.0                # stop after this long, like a person ending a session
 BROWSE_EVERY = (150, 420)      # seconds between idle looks at the auction house while waiting
 DATA_MINUTE = 17               # new price data appears about this many minutes past the hour
@@ -120,7 +121,11 @@ def search(win, lay, name):
 # ---------------------------------------------------------------- buying
 def buy_one(sct, win, p):
     """Search for one pick and buy up to its quantity if the live price is still good. Returns copper spent."""
-    name, most, qty = p["name"], p["most"], p["qty"]
+    name, most, qty = p["name"], min(p["most"], MAX_SPEND), p["qty"]
+    qty = min(qty, MAX_SPEND // max(1, most))
+    if qty < 1:
+        say(f"   {name}: one costs over the 50s limit; skipping")
+        return 0
     s = win.scale
     lay = to_browse(win)
     if not lay:
@@ -154,6 +159,9 @@ def buy_one(sct, win, p):
     if total is None or not btn:
         say(f"   cannot read the Total or find the Buy button; not buying blind")
         win.dump("hold_no_total")
+        return 0
+    if total > MAX_SPEND:
+        say(f"   total {vis.money_str(total)} is over the 50s hard limit; not buying")
         return 0
     if total > qty * most:
         say(f"   total {vis.money_str(total)} for {qty} is over {ts.money(qty * most)}; not buying")
